@@ -96,7 +96,7 @@ data class CandleColors(val name: String, val up: Color, val down: Color)
 val COLOR_PRESETS = listOf(
     CandleColors("Classic", Color(0xFF26A69A), Color(0xFFEF5350)),
     CandleColors("Blue / Red", Color(0xFF2962FF), Color(0xFFFF3D00)),
-    CandleColors("Mono", Color(0xFFE8EAF0), Color(0xFF5A6274)),
+    CandleColors("Black / White", Color(0xFFFFFFFF), Color(0xFF111111)),
     CandleColors("Purple", Color(0xFF9C6BFF), Color(0xFFFF6B9D)),
     CandleColors("Gold", Color(0xFFF5C542), Color(0xFF8A6D3B))
 )
@@ -118,7 +118,7 @@ val DRAW_COLORS = listOf(
 data class Drawing(
     val id: Long, val type: Tool,
     val t1: Long, val p1: Double, val t2: Long, val p2: Double,
-    val colorIdx: Int = 0, val width: Float = 2.5f,
+    val colorIdx: Int = 1, val width: Float = 2.5f,
     val fillAlpha: Float = 0.15f, val size: Float = 1f,
     val dashed: Boolean = false, val extendRight: Boolean = true
 ) {
@@ -126,7 +126,7 @@ data class Drawing(
 }
 
 val DATA_SOURCES = listOf("Biquote", "Twelve Data", "Yahoo Finance", "Custom API")
-const val APP_VERSION = "1.4"
+const val APP_VERSION = "1.5"
 
 val DEFAULT_WATCHLIST = listOf("EURUSD", "GBPUSD", "XAUUSD", "USDJPY", "USDCHF", "EURJPY", "AUDUSD", "BTCUSD", "ETHUSD")
 val CURATED = listOf(
@@ -348,18 +348,36 @@ fun ChartistApp() {
                     }
                     Spacer(Modifier.height(6.dp))
                 }
-                // Chart inside a defined frame; OHLC strip lives inside the frame's axis area
-                Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 8.dp).padding(bottom = 8.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(pal.panel)
-                    .border(1.dp, pal.grid, RoundedCornerShape(12.dp))) {
-                    when {
-                        bars.isNotEmpty() -> CandleChart(symbol, bars, COLOR_PRESETS[colorIdx], logScale, tf, pal,
-                            tool, drawings, indicators,
-                            onDrawingsChange = { saveDrawings(it) },
-                            onToolChange = { tool = it })
-                        error != null -> Text(error!!, color = pal.muted, modifier = Modifier.align(Alignment.Center))
-                        else -> CircularProgressIndicator(Modifier.align(Alignment.Center), color = pal.accent)
+                // Chart inside a defined frame; go-to-latest sits OUTSIDE the frame
+                var showLatest by remember { mutableStateOf(false) }
+                var latestReset by remember { mutableIntStateOf(0) }
+                Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 8.dp).padding(bottom = 8.dp)) {
+                    Box(Modifier.fillMaxSize().padding(bottom = 46.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(pal.panel)
+                        .border(1.dp, pal.grid, RoundedCornerShape(12.dp))) {
+                        when {
+                            bars.isNotEmpty() -> CandleChart(symbol, bars, COLOR_PRESETS[colorIdx], logScale, tf, pal,
+                                tool, drawings, indicators, latestReset,
+                                onDrawingsChange = { saveDrawings(it) },
+                                onToolChange = { tool = it },
+                                onLatestVisibility = { showLatest = it })
+                            error != null -> Text(error!!, color = pal.muted, modifier = Modifier.align(Alignment.Center))
+                            else -> CircularProgressIndicator(Modifier.align(Alignment.Center), color = pal.accent)
+                        }
+                    }
+                    if (showLatest) {
+                        Row(Modifier.align(Alignment.BottomEnd)
+                            .clip(RoundedCornerShape(10.dp)).background(pal.accent)
+                            .clickable { latestReset++ }
+                            .padding(horizontal = 14.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Filled.PlayArrow, contentDescription = "Go to latest candle",
+                                tint = Color.White, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Latest", color = Color.White, fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold)
+                        }
                     }
                 }
             }
@@ -464,9 +482,10 @@ val FIB_LEVELS = listOf(0.0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0)
 @Composable
 fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale: Boolean,
                 tf: Timeframe, pal: Palette, tool: Tool, drawings: List<Drawing>,
-                indicators: List<IndicatorConfig>,
+                indicators: List<IndicatorConfig>, latestReset: Int,
                 onDrawingsChange: (List<Drawing>) -> Unit,
-                onToolChange: (Tool) -> Unit) {
+                onToolChange: (Tool) -> Unit,
+                onLatestVisibility: (Boolean) -> Unit) {
     val density = LocalDensity.current
     // View state is keyed by symbol+timeframe only, NOT by bars: refresh never resets it.
     var candleW by remember(symbol, tf) { mutableFloatStateOf(11f) }
@@ -480,12 +499,20 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
     var editOpen by remember(symbol, tf) { mutableStateOf(false) }
     var showTools by remember { mutableStateOf(false) }
     var magnet by remember { mutableStateOf(true) }
-    var drawColorIdx by remember { mutableIntStateOf(0) }
+    var drawColorIdx by remember { mutableIntStateOf(1) } // blue by default
     val measurer = rememberTextMeasurer()
     val labelStyle = TextStyle(color = pal.muted, fontSize = 10.sp)
     val zone = remember { ZoneId.systemDefault() }
     val follow = offsetX < candleW * 1.5f
     val selected = drawings.firstOrNull { it.id == selectedId }
+
+    // Go-to-latest button lives outside the frame (parent); report visibility
+    // and react to its taps. Hidden while any menu is open or a tool is armed.
+    val latestVisible = !follow && !editOpen && !showTools && tool == Tool.NONE
+    LaunchedEffect(latestVisible) { onLatestVisibility(latestVisible) }
+    LaunchedEffect(latestReset) {
+        if (latestReset > 0) { offsetX = 0f; offsetY = 0f }
+    }
 
     // Preserve the visible window when new candles arrive while scrolled back.
     var prevCount by remember(symbol, tf) { mutableIntStateOf(0) }
@@ -524,7 +551,7 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
     }
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val axisW = with(density) { 62.dp.toPx() }
+        val axisW = with(density) { 76.dp.toPx() }
         val timeH = with(density) { 28.dp.toPx() }   // time-axis labels (bottom area is purely the axis)
         val widthPx = with(density) { maxWidth.toPx() }
         val heightPx = with(density) { maxHeight.toPx() }
@@ -584,6 +611,13 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                 }
             }
             return t to p
+        }
+
+        fun snapCrosshair(pos: Offset): Offset {
+            val g = geomState.value; val b = barsState.value
+            if (b.isEmpty()) return pos
+            val idx = kotlin.math.round(g.indexFloatAt(pos.x)).toInt().coerceIn(0, b.size - 1)
+            return Offset(g.xOf(idx), pos.y.coerceIn(0f, g.chartH))
         }
 
         fun handlesOf(d: Drawing): List<Offset> {
@@ -680,7 +714,7 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                         if (ev == null) {
                             longPressed = true
                             if (toolState.value == Tool.NONE && startPos.x <= g0.chartW && startPos.y <= g0.chartH)
-                                crosshair = startPos
+                                crosshair = snapCrosshair(startPos)
                             continue
                         }
                         val pressed = ev.changes.filter { it.pressed }
@@ -775,8 +809,8 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                         when (mode) {
                             0 -> {
                                 if (crosshair != null) {
-                                    crosshair = Offset(pos.x.coerceIn(0f, g.chartW),
-                                        pos.y.coerceIn(0f, g.chartH))
+                                    // horizontal: candle-to-candle, stops at candle centres
+                                    crosshair = snapCrosshair(pos)
                                 } else if (startPos.x > g.chartW) {
                                     // drag on price axis: vertical scale
                                     priceZoom = (priceZoom * (1f - delta.y / size.height))
@@ -861,7 +895,7 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                     val yy = g.yOf(p)
                     if (yy < 0 || yy > chartH) continue
                     drawLine(pal.grid, Offset(0f, yy), Offset(chartW, yy), strokeWidth = 1f)
-                    drawText(measurer, fmtPrice(p), Offset(chartW + 6f, yy - 14f), labelStyle)
+                    drawAxisLabel(measurer, fmtPrice(p), chartW, yy, null, pal.muted)
                 }
                 drawLine(pal.grid, Offset(chartW, 0f), Offset(chartW, chartH), strokeWidth = 1f)
                 drawLine(pal.grid, Offset(0f, chartH), Offset(chartW, chartH), strokeWidth = 1f)
@@ -875,6 +909,10 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                         strokeWidth = max(1f, bodyW * 0.12f))
                     val top = g.yOf(max(b.open, b.close)); val bot = g.yOf(min(b.open, b.close))
                     drawRect(col, Offset(cx - bodyW / 2, top), Size(bodyW, max(1f, bot - top)))
+                    if (col == Color.White) {
+                        drawRect(Color(0xFF111111), Offset(cx - bodyW / 2, top),
+                            Size(bodyW, max(1f, bot - top)), style = Stroke(width = 1.4f))
+                    }
                 }
                 // Overlay indicators
                 for ((cfg, seriesList) in overlaySeries) {
@@ -921,9 +959,7 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                     val col = if (last.close >= last.open) colors.up else colors.down
                     drawLine(col, Offset(0f, ly), Offset(chartW, ly), strokeWidth = 1f,
                         pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f)))
-                    drawRect(col, Offset(chartW, ly - 11f), Size(axisW, 22f))
-                    drawText(measurer, fmtPrice(last.close), Offset(chartW + 6f, ly - 14f),
-                        TextStyle(color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold))
+                    drawAxisLabel(measurer, fmtPrice(last.close), chartW, ly, col, Color.White, bold = true)
                 }
                 // Oscillator sub-windows (RSI / MACD)
                 var oscTop = chartH
@@ -946,7 +982,7 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                         for (lvl in listOf(30.0, 70.0)) {
                             drawLine(pal.grid, Offset(0f, oy(lvl)), Offset(chartW, oy(lvl)), 1f,
                                 pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 4f)))
-                            drawText(measurer, lvl.toInt().toString(), Offset(chartW + 6f, oy(lvl) - 12f), labelStyle)
+                            drawAxisLabel(measurer, lvl.toInt().toString(), chartW, oy(lvl), null, pal.muted)
                         }
                     } else {
                         drawLine(pal.grid, Offset(0f, oy(0.0)), Offset(chartW, oy(0.0)), 1f)
@@ -991,11 +1027,12 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                 for (i in firstIdx until endIdx) {
                     if (i % labelEvery != 0) continue
                     val cx = g.xOf(i)
-                    if (cx < 26 || cx > chartW - 6) continue
+                    if (cx < -20 || cx > chartW + 20) continue
                     drawLine(pal.grid, Offset(cx, axisTop), Offset(cx, axisTop + 5f), strokeWidth = 1f)
                     val txt = Instant.ofEpochMilli(bars[i].time).atZone(zone).format(fmt)
                     val w = measurer.measure(txt, labelStyle).size.width
-                    drawText(measurer, txt, Offset(cx - w / 2f, axisTop + 7f), labelStyle)
+                    val lx = (cx - w / 2f).coerceIn(4.dp.toPx(), max(4.dp.toPx(), widthPx - w - 4.dp.toPx()))
+                    drawText(measurer, txt, Offset(lx, axisTop + 6.dp.toPx()), labelStyle)
                 }
                 drawLine(pal.grid, Offset(0f, axisTop + timeH), Offset(widthPx, axisTop + timeH), strokeWidth = 1f)
                 // Crosshair (free in both directions)
@@ -1005,26 +1042,40 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                             pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 4f)))
                         drawLine(pal.muted, Offset(0f, ch.y), Offset(chartW, ch.y), 1f,
                             pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 4f)))
-                        drawRect(pal.panel2, Offset(chartW, ch.y - 11f), Size(axisW, 22f))
-                        drawText(measurer, fmtPrice(g.priceAt(ch.y)), Offset(chartW + 6f, ch.y - 14f),
-                            TextStyle(color = pal.text, fontSize = 10.sp, fontWeight = FontWeight.Bold))
-                        // Time chip sits ABOVE the axis, inside the chart — no overlap
-                        val tTxt = Instant.ofEpochMilli(g.timeAt(ch.x, bars)).atZone(zone)
+                        drawAxisLabel(measurer, fmtPrice(g.priceAt(ch.y)), chartW, ch.y,
+                            pal.panel2, pal.text, bold = true)
+                        // Crosshair sits on a candle centre: chip shows that candle's time,
+                        // fully inside the chart with a clear gap above the time axis.
+                        val idx = kotlin.math.round(g.indexFloatAt(ch.x)).toInt()
+                            .coerceIn(0, bars.size - 1)
+                        val b = bars[idx]
+                        val tTxt = Instant.ofEpochMilli(b.time).atZone(zone)
                             .format(DateTimeFormatter.ofPattern("EEE dd MMM HH:mm"))
                         val chipStyle = TextStyle(color = Color.White, fontSize = 11.sp,
                             fontWeight = FontWeight.Bold)
-                        val tw = measurer.measure(tTxt, chipStyle).size.width + 18f
-                        val tx = (ch.x - tw / 2f).coerceIn(2f, max(2f, chartW - tw - 2f))
-                        drawRoundRect(pal.accent, Offset(tx, axisTop - 66f), Size(tw, 26f),
-                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(7f, 7f))
-                        drawText(measurer, tTxt, Offset(tx + 9f, axisTop - 61f), chipStyle)
-                        // OHLC info box
-                        val idx = g.indexFloatAt(ch.x).toInt().coerceIn(0, bars.size - 1)
-                        val b = bars[idx]
+                        val tm = measurer.measure(tTxt, chipStyle)
+                        val chipW = tm.size.width + 20.dp.toPx()
+                        val chipH = tm.size.height + 10.dp.toPx()
+                        val tx = (ch.x - chipW / 2f).coerceIn(4.dp.toPx(),
+                            max(4.dp.toPx(), chartW - chipW - 4.dp.toPx()))
+                        val chipTop = axisTop - chipH - 10.dp.toPx()
+                        drawRoundRect(pal.accent, Offset(tx, chipTop), Size(chipW, chipH),
+                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(8.dp.toPx(), 8.dp.toPx()))
+                        drawText(measurer, tTxt,
+                            Offset(tx + (chipW - tm.size.width) / 2f,
+                                chipTop + (chipH - tm.size.height) / 2f), chipStyle)
+                        // OHLC info box: clear of the pencil button, solid background
                         val info = "O ${fmtPrice(b.open)}  H ${fmtPrice(b.high)}  L ${fmtPrice(b.low)}  C ${fmtPrice(b.close)}"
-                        val iw = measurer.measure(info, TextStyle(fontSize = 11.sp)).size.width + 16f
-                        drawRect(pal.panel2, Offset(150f, 8f), Size(min(chartW - 158f, iw), 26f))
-                        drawText(measurer, info, Offset(158f, 12f), TextStyle(color = pal.text, fontSize = 11.sp))
+                        val infoStyle = TextStyle(color = pal.text, fontSize = 11.sp)
+                        val im = measurer.measure(info, infoStyle)
+                        val boxX = 62.dp.toPx()
+                        val boxW = min(im.size.width + 16.dp.toPx(), chartW - boxX - 4.dp.toPx())
+                        val boxH = im.size.height + 8.dp.toPx()
+                        drawRoundRect(pal.panel2, Offset(boxX, 8.dp.toPx()), Size(boxW, boxH),
+                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(6.dp.toPx(), 6.dp.toPx()))
+                        drawText(measurer, info,
+                            Offset(boxX + 8.dp.toPx(), 8.dp.toPx() + (boxH - im.size.height) / 2f),
+                            infoStyle)
                     }
                 }
             }
@@ -1118,14 +1169,14 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                                 updateDrawing(d.copy(colorIdx = i))
                             })
                     }
-                    EditChip(pal, "W${d.width.toInt()}") {
+                    EditIconButton(pal, "width", d.width) {
                         val next = when {
                             d.width < 2f -> 2.5f; d.width < 3.5f -> 4f; else -> 1.5f
                         }
                         updateDrawing(d.copy(width = next))
                     }
                     if (d.type == Tool.RECT || d.type == Tool.FIB) {
-                        EditChip(pal, "Fill") {
+                        EditIconButton(pal, "fill", if (d.fillAlpha > 0f) 1f else 0f) {
                             val next = when {
                                 d.fillAlpha < 0.05f -> 0.15f
                                 d.fillAlpha < 0.25f -> 0.35f
@@ -1134,16 +1185,16 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                             updateDrawing(d.copy(fillAlpha = next))
                         }
                     }
-                    EditChip(pal, if (d.dashed) "- - -" else "———") {
+                    EditIconButton(pal, "style", if (d.dashed) 1f else 0f) {
                         updateDrawing(d.copy(dashed = !d.dashed))
                     }
                     if (d.type == Tool.FIB) {
-                        EditChip(pal, if (d.extendRight) "Extend ✓" else "Extend") {
+                        EditIconButton(pal, "extend", if (d.extendRight) 1f else 0f) {
                             updateDrawing(d.copy(extendRight = !d.extendRight))
                         }
                     }
                     if (d.type == Tool.MARKER) {
-                        EditChip(pal, "Size") {
+                        EditIconButton(pal, "size", d.size) {
                             val next = when {
                                 d.size < 1.2f -> 1.6f; d.size < 1.8f -> 2.2f; else -> 0.8f
                             }
@@ -1165,26 +1216,69 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                 }
             }
 
-            // Go-to-latest button (small, corner; hidden while any menu is open)
-            if (!follow && !editOpen && !showTools && tool == Tool.NONE) {
-                Box(Modifier.align(Alignment.BottomEnd)
-                    .padding(end = 68.dp, bottom = 38.dp)
-                    .size(34.dp).clip(CircleShape).background(pal.accent)
-                    .clickable { offsetX = 0f; offsetY = 0f },
-                    contentAlignment = Alignment.Center) {
-                    Icon(Icons.Filled.PlayArrow, contentDescription = "Go to latest candle",
-                        tint = Color.White, modifier = Modifier.size(19.dp))
-                }
-            }
         }
     }
 }
 
+/** Icon buttons for the drawing edit menu (thickness / style / fill / extend / size). */
 @Composable
-fun EditChip(pal: Palette, label: String, onClick: () -> Unit) {
-    Box(Modifier.clip(RoundedCornerShape(8.dp)).background(pal.panel)
-        .clickable { onClick() }.padding(horizontal = 9.dp, vertical = 6.dp)) {
-        Text(label, fontSize = 12.sp, color = pal.text)
+fun EditIconButton(pal: Palette, kind: String, value: Float, onClick: () -> Unit) {
+    val active = when (kind) {
+        "fill", "style", "extend" -> value > 0f
+        else -> false
+    }
+    val col = if (active) Color.White else pal.text
+    Box(Modifier.size(36.dp).clip(RoundedCornerShape(9.dp))
+        .background(if (active) pal.accent else pal.panel)
+        .border(1.dp, if (active) pal.accent else pal.grid, RoundedCornerShape(9.dp))
+        .clickable { onClick() }, contentAlignment = Alignment.Center) {
+        Canvas(Modifier.size(24.dp)) {
+            val w = size.width; val h = size.height
+            when (kind) {
+                "width" -> { // three lines, current thickness highlighted
+                    val widths = listOf(1.5f, 2.5f, 4f)
+                    widths.forEachIndexed { i, lw ->
+                        val y = h * (0.26f + i * 0.24f)
+                        drawLine(if (lw == value) pal.accent else col.copy(alpha = 0.45f),
+                            Offset(w * 0.12f, y), Offset(w * 0.88f, y), strokeWidth = lw + 1f)
+                    }
+                }
+                "style" -> { // solid preview on top, dashed below; active one highlighted
+                    drawLine(if (value == 0f) pal.accent else col.copy(alpha = 0.45f),
+                        Offset(w * 0.10f, h * 0.34f), Offset(w * 0.90f, h * 0.34f), strokeWidth = 3f)
+                    drawLine(if (value > 0f) Color.White else col.copy(alpha = 0.45f),
+                        Offset(w * 0.10f, h * 0.68f), Offset(w * 0.90f, h * 0.68f), strokeWidth = 3f,
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(7f, 5f)))
+                }
+                "fill" -> { // rectangle, half filled
+                    drawRect(col.copy(alpha = 0.55f), Offset(w * 0.16f, h * 0.26f),
+                        Size(w * 0.34f, h * 0.48f))
+                    drawRect(col, Offset(w * 0.16f, h * 0.26f), Size(w * 0.68f, h * 0.48f),
+                        style = Stroke(width = 2.4f))
+                }
+                "extend" -> { // level line extending right with arrow
+                    drawLine(col, Offset(w * 0.08f, h * 0.38f), Offset(w * 0.62f, h * 0.38f), 2.6f)
+                    drawLine(col, Offset(w * 0.08f, h * 0.66f), Offset(w * 0.86f, h * 0.66f), 2.6f)
+                    val p = Path().apply {
+                        moveTo(w * 0.86f, h * 0.66f); lineTo(w * 0.70f, h * 0.54f)
+                        lineTo(w * 0.70f, h * 0.78f); close()
+                    }
+                    drawPath(p, col)
+                }
+                "size" -> { // small and big marker triangles
+                    val small = Path().apply {
+                        moveTo(w * 0.28f, h * 0.72f); lineTo(w * 0.16f, h * 0.44f)
+                        lineTo(w * 0.40f, h * 0.44f); close()
+                    }
+                    drawPath(small, col.copy(alpha = 0.55f))
+                    val big = Path().apply {
+                        moveTo(w * 0.68f, h * 0.86f); lineTo(w * 0.46f, h * 0.30f)
+                        lineTo(w * 0.90f, h * 0.30f); close()
+                    }
+                    drawPath(big, col)
+                }
+            }
+        }
     }
 }
 
@@ -1271,6 +1365,21 @@ fun MagnetIcon(col: Color, on: Boolean) {
     }
 }
 
+/** Price-axis label: right-aligned inside the axis strip, never clipped. */
+fun androidx.compose.ui.graphics.drawscope.DrawScope.drawAxisLabel(
+    measurer: androidx.compose.ui.text.TextMeasurer, text: String,
+    chartW: Float, y: Float, bg: Color?, fg: Color, bold: Boolean = false
+) {
+    val style = TextStyle(color = fg, fontSize = 10.sp,
+        fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal)
+    val m = measurer.measure(text, style)
+    val h = max(m.size.height.toFloat() + 4.dp.toPx(), 18.dp.toPx())
+    val top = (y - h / 2f).coerceIn(0f, max(0f, size.height - h))
+    if (bg != null) drawRect(bg, Offset(chartW, top), Size(size.width - chartW, h))
+    drawText(measurer, text,
+        Offset(size.width - 6.dp.toPx() - m.size.width, top + (h - m.size.height) / 2f), style)
+}
+
 fun androidx.compose.ui.graphics.drawscope.DrawScope.drawDrawing(
     d: Drawing, g: Geom, bars: List<Bar>, chartW: Float,
     measurer: androidx.compose.ui.text.TextMeasurer, isSelected: Boolean
@@ -1285,9 +1394,7 @@ fun androidx.compose.ui.graphics.drawscope.DrawScope.drawDrawing(
         Tool.HLINE -> {
             drawLine(col, Offset(0f, y1), Offset(chartW, y1), strokeWidth = d.width,
                 pathEffect = dash)
-            drawRect(col, Offset(chartW, y1 - 11f), Size(axisW, 22f))
-            drawText(measurer, fmtPrice(d.p1), Offset(chartW + 6f, y1 - 14f),
-                TextStyle(color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold))
+            drawAxisLabel(measurer, fmtPrice(d.p1), chartW, y1, col, Color.White, bold = true)
         }
         Tool.VLINE -> {
             drawLine(col, Offset(x1, 0f), Offset(x1, g.chartH), strokeWidth = d.width,
