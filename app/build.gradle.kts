@@ -3,6 +3,17 @@ plugins {
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+// Release signing is read from gradle properties / environment so no keystore
+// or password is committed to the repo:
+//   CHARTIST_KEYSTORE (path), CHARTIST_KEYSTORE_PASSWORD,
+//   CHARTIST_KEY_ALIAS, CHARTIST_KEY_PASSWORD
+// Without them, builds fall back to the debug key (sideloading still works,
+// Play Protect may warn because the app is outside the Play Store).
+val keystorePath: String? = (project.findProperty("CHARTIST_KEYSTORE") as String?)
+    ?: System.getenv("CHARTIST_KEYSTORE")
+val hasReleaseKey = !keystorePath.isNullOrBlank() && file(keystorePath).exists()
+
 android {
     namespace = "com.arash.chartist"
     compileSdk = 35
@@ -10,10 +21,32 @@ android {
         applicationId = "com.arash.chartist"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 3
+        versionName = "1.2"
     }
-    buildTypes { release { isMinifyEnabled = false } }
+    signingConfigs {
+        if (hasReleaseKey) {
+            create("release") {
+                storeFile = file(keystorePath!!)
+                storePassword = (project.findProperty("CHARTIST_KEYSTORE_PASSWORD") as String?)
+                    ?: System.getenv("CHARTIST_KEYSTORE_PASSWORD")
+                keyAlias = (project.findProperty("CHARTIST_KEY_ALIAS") as String?)
+                    ?: System.getenv("CHARTIST_KEY_ALIAS")
+                keyPassword = (project.findProperty("CHARTIST_KEY_PASSWORD") as String?)
+                    ?: System.getenv("CHARTIST_KEY_PASSWORD")
+            }
+        }
+    }
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            signingConfig = if (hasReleaseKey) signingConfigs.getByName("release")
+                else signingConfigs.getByName("debug")
+        }
+        debug {
+            if (hasReleaseKey) signingConfig = signingConfigs.getByName("release")
+        }
+    }
     buildFeatures { compose = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
