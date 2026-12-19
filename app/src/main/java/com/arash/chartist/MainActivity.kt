@@ -125,7 +125,7 @@ data class Drawing(
 }
 
 val DATA_SOURCES = listOf("Biquote", "Twelve Data", "Yahoo Finance", "Custom API")
-const val APP_VERSION = "1.2"
+const val APP_VERSION = "1.3"
 
 val DEFAULT_WATCHLIST = listOf("EURUSD", "GBPUSD", "XAUUSD", "USDJPY", "USDCHF", "EURJPY", "AUDUSD", "BTCUSD", "ETHUSD")
 val CURATED = listOf(
@@ -521,13 +521,12 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val axisW = with(density) { 62.dp.toPx() }
-        val timeH = with(density) { 26.dp.toPx() }   // time-axis labels
-        val ohlcH = with(density) { 24.dp.toPx() }   // OHLC strip, part of the axis area
+        val timeH = with(density) { 28.dp.toPx() }   // time-axis labels (bottom area is purely the axis)
         val widthPx = with(density) { maxWidth.toPx() }
         val heightPx = with(density) { maxHeight.toPx() }
         val chartW = widthPx - axisW
         val oscH = if (oscillators.isEmpty()) 0f else with(density) { (84 * oscillators.size).dp.toPx() }
-        val chartH = heightPx - timeH - ohlcH - oscH
+        val chartH = heightPx - timeH - oscH
 
         // Visible range + price window
         val visibleCount = if (chartW > 0) ceil(chartW / candleW).toInt() + 4 else 0
@@ -625,6 +624,9 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                 while (true) {
                     val downEvent = awaitPointerEvent(PointerEventPass.Main)
                     val down = downEvent.changes.firstOrNull { it.pressed } ?: continue
+                    // Touches on overlay buttons (pencil, toolbox, edit menu, play)
+                    // are consumed by those buttons first — never treat them as chart touches.
+                    if (down.isConsumed) continue
                     val startPos = down.position
                     val g0 = geomState.value
                     // Decide what this touch does
@@ -633,6 +635,8 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                         handlesOf(sel).indexOfFirst { (it - startPos).getDistance() < 44f } else -1
                     val bodyHit = if (toolState.value == Tool.NONE && handleIdx < 0) hitDrawing(startPos) else null
                     if (bodyHit != null) { selectedId = bodyHit.id }
+                    var dragTarget: Drawing? = bodyHit ?: sel
+                    var localPreview: Drawing? = null
                     val mode = when {
                         toolState.value != Tool.NONE -> 1 // draw
                         handleIdx >= 0 -> 2 // drag handle
@@ -642,9 +646,10 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                     if (mode == 1) {
                         val (t, p) = snapPoint(startPos)
                         val pend = pendingState.value
-                        preview = if (pend != null)
+                        localPreview = if (pend != null)
                             Drawing(-1, toolState.value, pend.first, pend.second, t, p, drawColorState.value)
                         else Drawing(-1, toolState.value, t, p, t, p, drawColorState.value)
+                        preview = localPreview
                     }
                     var lastPos = startPos
                     var moved = false
@@ -670,7 +675,7 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                             when {
                                 pinch -> { /* nothing */ }
                                 mode == 1 -> {
-                                    val pv = preview
+                                    val pv = localPreview
                                     val pend = pendingState.value
                                     val singleTapTool = toolState.value in
                                         listOf(Tool.HLINE, Tool.VLINE, Tool.MARKER)
@@ -759,13 +764,14 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                             }
                             1 -> {
                                 val (t, p) = snapPoint(pos)
-                                preview = preview?.copy(t2 = t, p2 = p)
+                                localPreview = localPreview?.copy(t2 = t, p2 = p)
+                                preview = localPreview
                             }
                             2 -> {
-                                val d = selectedState.value
+                                val d = dragTarget
                                 if (d != null) {
                                     val (t, p) = snapPoint(pos)
-                                    updateDrawing(when {
+                                    val nd = when {
                                         d.type == Tool.HLINE -> d.copy(p1 = p, p2 = p)
                                         d.type == Tool.VLINE -> d.copy(t1 = t, t2 = t)
                                         d.type == Tool.MARKER -> d.copy(t1 = t, p1 = p, t2 = t, p2 = p)
@@ -773,18 +779,22 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                                         d.type == Tool.RECT && handleIdx == 3 -> d.copy(t2 = t, p1 = p)
                                         handleIdx == 0 -> d.copy(t1 = t, p1 = p)
                                         else -> d.copy(t2 = t, p2 = p)
-                                    })
+                                    }
+                                    dragTarget = nd
+                                    updateDrawing(nd)
                                 }
                             }
                             3 -> {
-                                val d = selectedState.value
+                                val d = dragTarget
                                 if (d != null && moved) {
                                     val dt = g.timeAt(pos.x, barsState.value) -
                                         g.timeAt(lastPos.x, barsState.value)
                                     val dp = g.priceAt(pos.y) - g.priceAt(lastPos.y)
-                                    updateDrawing(d.copy(
+                                    val nd = d.copy(
                                         t1 = d.t1 + dt, t2 = d.t2 + dt,
-                                        p1 = d.p1 + dp, p2 = d.p2 + dp))
+                                        p1 = d.p1 + dp, p2 = d.p2 + dp)
+                                    dragTarget = nd
+                                    updateDrawing(nd)
                                 }
                             }
                         }
@@ -795,7 +805,8 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
             }
         }
 
-        Box(gestureModifier) {
+        Box(Modifier.fillMaxSize()) {
+          Box(gestureModifier) {
             Canvas(Modifier.fillMaxSize()) {
                 if (chartW <= 0 || chartH <= 0 || bars.isEmpty()) return@Canvas
                 val g = geom
@@ -966,32 +977,23 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                         val b = bars[idx]
                         val info = "O ${fmtPrice(b.open)}  H ${fmtPrice(b.high)}  L ${fmtPrice(b.low)}  C ${fmtPrice(b.close)}"
                         val iw = measurer.measure(info, TextStyle(fontSize = 11.sp)).size.width + 16f
-                        drawRect(pal.panel2, Offset(8f, 8f), Size(min(chartW - 16f, iw), 26f))
-                        drawText(measurer, info, Offset(16f, 12f), TextStyle(color = pal.text, fontSize = 11.sp))
+                        drawRect(pal.panel2, Offset(150f, 8f), Size(min(chartW - 158f, iw), 26f))
+                        drawText(measurer, info, Offset(158f, 12f), TextStyle(color = pal.text, fontSize = 11.sp))
                     }
                 }
             }
-
-            // OHLC strip — integrated into the axis area at the bottom of the frame
-            bars.lastOrNull()?.let { b ->
-                Row(Modifier.align(Alignment.BottomStart).fillMaxWidth()
-                    .padding(start = 12.dp, end = 12.dp, bottom = 3.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween) {
-                    Ohlc("O", b.open, pal); Ohlc("H", b.high, pal)
-                    Ohlc("L", b.low, pal); Ohlc("C", b.close, pal)
-                    Text(if (logScale) "LOG" else "LIN", fontSize = 11.sp, color = pal.muted)
-                }
-            }
+          } // end chart gesture layer — overlays below are siblings on top of it
 
             // Drawing toolbox (collapsible, minimal icons, top-left inside the frame)
             Column(Modifier.align(Alignment.TopStart).padding(8.dp)) {
-                Box(Modifier.size(36.dp).clip(CircleShape)
+                Box(Modifier.size(46.dp).clip(CircleShape)
                     .background(if (showTools || tool != Tool.NONE) pal.accent else pal.panel2)
+                    .border(1.dp, pal.grid, CircleShape)
                     .clickable { showTools = !showTools },
                     contentAlignment = Alignment.Center) {
                     Icon(Icons.Filled.Edit, contentDescription = "Drawing tools",
                         tint = if (showTools || tool != Tool.NONE) Color.White else pal.text,
-                        modifier = Modifier.size(18.dp))
+                        modifier = Modifier.size(21.dp))
                 }
                 if (showTools) {
                     Spacer(Modifier.height(6.dp))
@@ -999,14 +1001,14 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                         .border(1.dp, pal.grid, RoundedCornerShape(12.dp)).padding(4.dp),
                         verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         ToolIconButton(Tool.NONE, tool == Tool.NONE, pal) {
-                            onToolChange(Tool.NONE); pending = null; preview = null
+                            onToolChange(Tool.NONE); pending = null; preview = null; showTools = false
                         }
-                        ToolIconButton(Tool.TREND, tool == Tool.TREND, pal) { onToolChange(Tool.TREND) }
-                        ToolIconButton(Tool.HLINE, tool == Tool.HLINE, pal) { onToolChange(Tool.HLINE) }
-                        ToolIconButton(Tool.VLINE, tool == Tool.VLINE, pal) { onToolChange(Tool.VLINE) }
-                        ToolIconButton(Tool.RECT, tool == Tool.RECT, pal) { onToolChange(Tool.RECT) }
-                        ToolIconButton(Tool.FIB, tool == Tool.FIB, pal) { onToolChange(Tool.FIB) }
-                        ToolIconButton(Tool.MARKER, tool == Tool.MARKER, pal) { onToolChange(Tool.MARKER) }
+                        ToolIconButton(Tool.TREND, tool == Tool.TREND, pal) { onToolChange(Tool.TREND); showTools = false }
+                        ToolIconButton(Tool.HLINE, tool == Tool.HLINE, pal) { onToolChange(Tool.HLINE); showTools = false }
+                        ToolIconButton(Tool.VLINE, tool == Tool.VLINE, pal) { onToolChange(Tool.VLINE); showTools = false }
+                        ToolIconButton(Tool.RECT, tool == Tool.RECT, pal) { onToolChange(Tool.RECT); showTools = false }
+                        ToolIconButton(Tool.FIB, tool == Tool.FIB, pal) { onToolChange(Tool.FIB); showTools = false }
+                        ToolIconButton(Tool.MARKER, tool == Tool.MARKER, pal) { onToolChange(Tool.MARKER); showTools = false }
                         // Magnet toggle
                         Box(Modifier.size(40.dp).clip(RoundedCornerShape(9.dp))
                             .background(if (magnet) pal.accent else Color.Transparent)
@@ -1033,11 +1035,27 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                 }
             }
 
+            // Hint while a draw tool is armed (tap chip to cancel)
+            if (tool != Tool.NONE) {
+                val hint = when (tool) {
+                    Tool.HLINE -> "Tap on the chart to place the line  ✕"
+                    Tool.VLINE -> "Tap on the chart to place the line  ✕"
+                    Tool.MARKER -> "Tap on the chart to place the marker  ✕"
+                    else -> "Drag on the chart to draw  ✕"
+                }
+                Box(Modifier.align(Alignment.TopCenter).padding(top = 10.dp)
+                    .clip(RoundedCornerShape(50)).background(pal.accent)
+                    .clickable { onToolChange(Tool.NONE); pending = null; preview = null }
+                    .padding(horizontal = 14.dp, vertical = 7.dp)) {
+                    Text(hint, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+
             // Edit menu for the selected drawing
             if (editOpen && selected != null) {
                 val d = selected
                 Row(Modifier.align(Alignment.BottomCenter)
-                    .padding(bottom = 56.dp)
+                    .padding(bottom = 38.dp)
                     .clip(RoundedCornerShape(14.dp)).background(pal.panel2)
                     .border(1.dp, pal.grid, RoundedCornerShape(14.dp))
                     .padding(horizontal = 8.dp, vertical = 6.dp),
@@ -1094,7 +1112,7 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
             // Go-to-latest button (small, tucked into the corner)
             if (!follow) {
                 Box(Modifier.align(Alignment.BottomEnd)
-                    .padding(end = 68.dp, bottom = 58.dp)
+                    .padding(end = 68.dp, bottom = 38.dp)
                     .size(34.dp).clip(CircleShape).background(pal.accent)
                     .clickable { offsetX = 0f; offsetY = 0f },
                     contentAlignment = Alignment.Center) {
@@ -1104,11 +1122,6 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
             }
         }
     }
-}
-
-@Composable
-fun Ohlc(label: String, v: Double, pal: Palette) {
-    Row { Text("$label ", fontSize = 12.sp, color = pal.muted); Text(fmtPrice(v), fontSize = 12.sp, color = pal.text) }
 }
 
 @Composable
