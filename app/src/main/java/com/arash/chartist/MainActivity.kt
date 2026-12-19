@@ -119,13 +119,14 @@ data class Drawing(
     val id: Long, val type: Tool,
     val t1: Long, val p1: Double, val t2: Long, val p2: Double,
     val colorIdx: Int = 0, val width: Float = 2.5f,
-    val fillAlpha: Float = 0.15f, val size: Float = 1f
+    val fillAlpha: Float = 0.15f, val size: Float = 1f,
+    val dashed: Boolean = false, val extendRight: Boolean = true
 ) {
     val color: Color get() = DRAW_COLORS[colorIdx % DRAW_COLORS.size]
 }
 
 val DATA_SOURCES = listOf("Biquote", "Twelve Data", "Yahoo Finance", "Custom API")
-const val APP_VERSION = "1.3"
+const val APP_VERSION = "1.4"
 
 val DEFAULT_WATCHLIST = listOf("EURUSD", "GBPUSD", "XAUUSD", "USDJPY", "USDCHF", "EURJPY", "AUDUSD", "BTCUSD", "ETHUSD")
 val CURATED = listOf(
@@ -379,7 +380,7 @@ fun ChartistApp() {
 
 fun serializeDrawings(list: List<Drawing>): String =
     list.joinToString(";") {
-        "${it.type.name},${it.t1},${it.p1},${it.t2},${it.p2},${it.id},${it.colorIdx},${it.width},${it.fillAlpha},${it.size}"
+        "${it.type.name},${it.t1},${it.p1},${it.t2},${it.p2},${it.id},${it.colorIdx},${it.width},${it.fillAlpha},${it.size},${if (it.dashed) 1 else 0},${if (it.extendRight) 1 else 0}"
     }
 
 fun parseDrawings(s: String): List<Drawing> {
@@ -389,7 +390,10 @@ fun parseDrawings(s: String): List<Drawing> {
         try {
             when {
                 f.size >= 10 -> Drawing(f[5].toLong(), Tool.valueOf(f[0]), f[1].toLong(), f[2].toDouble(),
-                    f[3].toLong(), f[4].toDouble(), f[6].toInt(), f[7].toFloat(), f[8].toFloat(), f[9].toFloat())
+                    f[3].toLong(), f[4].toDouble(), f[6].toInt(), f[7].toFloat(), f[8].toFloat(), f[9].toFloat(),
+                    dashed = f.getOrNull(10) == "1" ||
+                        (f.size < 11 && Tool.valueOf(f[0]) in listOf(Tool.HLINE, Tool.VLINE)),
+                    extendRight = f.getOrNull(11) != "0")
                 f.size == 5 -> Drawing(part.hashCode().toLong(), Tool.valueOf(f[0]), f[1].toLong(),
                     f[2].toDouble(), f[3].toLong(), f[4].toDouble())
                 else -> null
@@ -553,20 +557,30 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
         val drawColorState = rememberUpdatedState(drawColorIdx)
 
         // ----- helpers (used by the gesture handler) -----
-        fun snapPoint(pos: Offset): Pair<Long, Double> {
+        fun snapPoint(pos: Offset, forTool: Tool = toolState.value): Pair<Long, Double> {
             val g = geomState.value; val b = barsState.value
             val x = pos.x.coerceIn(0f, g.chartW); val y = pos.y.coerceIn(0f, g.chartH)
             var t = g.timeAt(x, b)
             var p = g.priceAt(y)
             if (magnetState.value && b.isNotEmpty()) {
-                val idx = g.indexFloatAt(x).toInt().coerceIn(0, b.size - 1)
-                val bar = b[idx]
-                // snap price to nearest OHLC extreme of the nearest candle
-                val cand = listOf(bar.open, bar.high, bar.low, bar.close)
-                    .minByOrNull { abs(g.yOf(it) - y) }
-                if (cand != null && abs(g.yOf(cand) - y) < 30f) {
-                    p = cand
-                    t = bar.time
+                // nearest candle by centre (round, not truncate -> no skipping)
+                val idx = kotlin.math.round(g.indexFloatAt(x)).toInt().coerceIn(0, b.size - 1)
+                if (forTool == Tool.VLINE) {
+                    t = b[idx].time // vertical line sits on the candle centre
+                } else {
+                    // nearest OHLC among the nearest candle and its neighbours,
+                    // so the snap target changes smoothly instead of jumping
+                    var best: Double? = null; var bestDist = Float.MAX_VALUE; var bestTime = t
+                    for (j in max(0, idx - 1)..min(b.size - 1, idx + 1)) {
+                        for (cand in listOf(b[j].open, b[j].high, b[j].low, b[j].close)) {
+                            val dist = abs(g.yOf(cand) - y)
+                            if (dist < bestDist) { bestDist = dist; best = cand; bestTime = b[j].time }
+                        }
+                    }
+                    if (best != null && bestDist < 42f) {
+                        p = best
+                        if (forTool != Tool.HLINE) t = bestTime
+                    }
                 }
             }
             return t to p
@@ -657,6 +671,7 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                     var prevCentroid = startPos
                     var prevSpan = 0f
                     var pinch = false
+                    var wasPinch = false
                     var active = true
                     while (active) {
                         val ev = if (!moved && !longPressed && mode == 0 && !pinch)
@@ -685,6 +700,7 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                                             val (t, p) = snapPoint(upPos)
                                             val d = pv.copy(
                                                 id = System.currentTimeMillis(),
+                                                dashed = toolState.value in listOf(Tool.HLINE, Tool.VLINE),
                                                 t2 = if (singleTapTool) pv.t1 else t,
                                                 p2 = if (singleTapTool) pv.p1 else p)
                                             finishNewDrawing(d)
@@ -716,13 +732,14 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                             break
                         }
                         if (pressed.size >= 2) {
-                            pinch = true; moved = true
+                            if (!pinch) { prevSpan = 0f } // fresh pinch: no first-frame jump
+                            pinch = true; wasPinch = true; moved = true
                             val centroid = Offset(
                                 pressed.map { it.position.x }.average().toFloat(),
                                 pressed.map { it.position.y }.average().toFloat())
                             val span = (pressed[0].position - pressed[1].position).getDistance()
                             if (prevSpan > 0f) {
-                                val zoom = span / prevSpan
+                                val zoom = (span / prevSpan).coerceIn(0.92f, 1.09f)
                                 val pan = centroid - prevCentroid
                                 val g = geomState.value
                                 if (centroid.x > g.chartW) {
@@ -731,8 +748,10 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                                 } else {
                                     val oldW = candleW
                                     candleW = (candleW * zoom).coerceIn(2.5f, 70f)
-                                    val idxFromRight = (g.chartW - g.rightPad - centroid.x + offsetX) / oldW
-                                    offsetX = idxFromRight * candleW - (g.chartW - g.rightPad - centroid.x)
+                                    // anchor the candle under the fingers; rightPad scales
+                                    // with candleW, so use the NEW pad on the new side
+                                    val idxFromRight = (g.chartW - 2f * oldW - centroid.x + offsetX) / oldW
+                                    offsetX = idxFromRight * candleW - (g.chartW - 2f * candleW - centroid.x)
                                     offsetX = (offsetX + pan.x).coerceIn(-g.chartW * 0.5f,
                                         max(0f, (barsState.value.size - 5) * candleW))
                                     offsetY = (offsetY + pan.y).coerceIn(-g.chartH * 0.9f, g.chartH * 0.9f)
@@ -743,6 +762,13 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                             continue
                         }
                         val pos = pressed[0].position
+                        if (wasPinch) {
+                            // one finger lifted after pinch: re-baseline, no pan jump
+                            wasPinch = false; pinch = false; prevSpan = 0f
+                            lastPos = pos
+                            pressed.forEach { it.consume() }
+                            continue
+                        }
                         val delta = pos - lastPos
                         if ((pos - startPos).getDistance() > 12f) moved = true
                         val g = geomState.value
@@ -770,7 +796,7 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                             2 -> {
                                 val d = dragTarget
                                 if (d != null) {
-                                    val (t, p) = snapPoint(pos)
+                                    val (t, p) = snapPoint(pos, d.type)
                                     val nd = when {
                                         d.type == Tool.HLINE -> d.copy(p1 = p, p2 = p)
                                         d.type == Tool.VLINE -> d.copy(t1 = t, t2 = t)
@@ -790,9 +816,29 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                                     val dt = g.timeAt(pos.x, barsState.value) -
                                         g.timeAt(lastPos.x, barsState.value)
                                     val dp = g.priceAt(pos.y) - g.priceAt(lastPos.y)
-                                    val nd = d.copy(
+                                    var nd = d.copy(
                                         t1 = d.t1 + dt, t2 = d.t2 + dt,
                                         p1 = d.p1 + dp, p2 = d.p2 + dp)
+                                    if (magnetState.value && barsState.value.isNotEmpty()) {
+                                        val b = barsState.value
+                                        if (d.type == Tool.VLINE) {
+                                            val idx = kotlin.math.round(g.indexFloatAt(pos.x))
+                                                .toInt().coerceIn(0, b.size - 1)
+                                            nd = nd.copy(t1 = b[idx].time, t2 = b[idx].time)
+                                        } else if (d.type == Tool.HLINE) {
+                                            val idx = kotlin.math.round(g.indexFloatAt(pos.x))
+                                                .toInt().coerceIn(0, b.size - 1)
+                                            var best: Double? = null; var bestDist = Float.MAX_VALUE
+                                            for (j in max(0, idx - 1)..min(b.size - 1, idx + 1)) {
+                                                for (cand in listOf(b[j].open, b[j].high, b[j].low, b[j].close)) {
+                                                    val dist = abs(g.yOf(cand) - pos.y)
+                                                    if (dist < bestDist) { bestDist = dist; best = cand }
+                                                }
+                                            }
+                                            if (best != null && bestDist < 42f)
+                                                nd = nd.copy(p1 = best, p2 = best)
+                                        }
+                                    }
                                     dragTarget = nd
                                     updateDrawing(nd)
                                 }
@@ -969,9 +1015,9 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                             fontWeight = FontWeight.Bold)
                         val tw = measurer.measure(tTxt, chipStyle).size.width + 18f
                         val tx = (ch.x - tw / 2f).coerceIn(2f, max(2f, chartW - tw - 2f))
-                        drawRoundRect(pal.accent, Offset(tx, axisTop - 30f), Size(tw, 24f),
+                        drawRoundRect(pal.accent, Offset(tx, axisTop - 66f), Size(tw, 26f),
                             cornerRadius = androidx.compose.ui.geometry.CornerRadius(7f, 7f))
-                        drawText(measurer, tTxt, Offset(tx + 9f, axisTop - 26f), chipStyle)
+                        drawText(measurer, tTxt, Offset(tx + 9f, axisTop - 61f), chipStyle)
                         // OHLC info box
                         val idx = g.indexFloatAt(ch.x).toInt().coerceIn(0, bars.size - 1)
                         val b = bars[idx]
@@ -1011,10 +1057,11 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                         ToolIconButton(Tool.MARKER, tool == Tool.MARKER, pal) { onToolChange(Tool.MARKER); showTools = false }
                         // Magnet toggle
                         Box(Modifier.size(40.dp).clip(RoundedCornerShape(9.dp))
-                            .background(if (magnet) pal.accent else Color.Transparent)
+                            .background(if (magnet) pal.accent else pal.panel)
+                            .border(1.dp, if (magnet) pal.accent else pal.grid, RoundedCornerShape(9.dp))
                             .clickable { magnet = !magnet },
                             contentAlignment = Alignment.Center) {
-                            MagnetIcon(if (magnet) Color.White else pal.text)
+                            MagnetIcon(if (magnet) Color.White else pal.muted, magnet)
                         }
                         Box(Modifier.size(40.dp).clip(RoundedCornerShape(9.dp))
                             .clickable {
@@ -1055,7 +1102,8 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
             if (editOpen && selected != null) {
                 val d = selected
                 Row(Modifier.align(Alignment.BottomCenter)
-                    .padding(bottom = 38.dp)
+                    .padding(bottom = 38.dp, start = 6.dp, end = 6.dp)
+                    .horizontalScroll(rememberScrollState())
                     .clip(RoundedCornerShape(14.dp)).background(pal.panel2)
                     .border(1.dp, pal.grid, RoundedCornerShape(14.dp))
                     .padding(horizontal = 8.dp, vertical = 6.dp),
@@ -1086,6 +1134,14 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                             updateDrawing(d.copy(fillAlpha = next))
                         }
                     }
+                    EditChip(pal, if (d.dashed) "- - -" else "———") {
+                        updateDrawing(d.copy(dashed = !d.dashed))
+                    }
+                    if (d.type == Tool.FIB) {
+                        EditChip(pal, if (d.extendRight) "Extend ✓" else "Extend") {
+                            updateDrawing(d.copy(extendRight = !d.extendRight))
+                        }
+                    }
                     if (d.type == Tool.MARKER) {
                         EditChip(pal, "Size") {
                             val next = when {
@@ -1109,8 +1165,8 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                 }
             }
 
-            // Go-to-latest button (small, tucked into the corner)
-            if (!follow) {
+            // Go-to-latest button (small, corner; hidden while any menu is open)
+            if (!follow && !editOpen && !showTools && tool == Tool.NONE) {
                 Box(Modifier.align(Alignment.BottomEnd)
                     .padding(end = 68.dp, bottom = 38.dp)
                     .size(34.dp).clip(CircleShape).background(pal.accent)
@@ -1168,12 +1224,16 @@ fun ToolIconButton(tool: Tool, selected: Boolean, pal: Palette, onClick: () -> U
                 Tool.RECT -> drawRect(col, Offset(w * 0.14f, h * 0.24f),
                     Size(w * 0.72f, h * 0.52f), style = Stroke(sw))
                 Tool.FIB -> {
-                    for ((i, f) in listOf(0.14f, 0.38f, 0.5f, 0.62f, 0.86f).withIndex()) {
-                        drawLine(col, Offset(w * 0.12f, h * f),
-                            Offset(w * (0.88f - i * 0.07f), h * f), if (i == 2) sw else 1.6f)
+                    // level lines with the diagonal and endpoint dots
+                    val levels = listOf(0.12f, 0.36f, 0.5f, 0.64f, 0.88f)
+                    for ((i, f) in levels.withIndex()) {
+                        drawLine(col, Offset(w * 0.10f, h * f), Offset(w * 0.90f, h * f),
+                            if (i == 0 || i == levels.size - 1) sw else 1.5f)
                     }
-                    drawLine(col, Offset(w * 0.12f, h * 0.86f), Offset(w * 0.6f, h * 0.14f), 1.4f,
-                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 4f)))
+                    drawLine(col, Offset(w * 0.18f, h * 0.88f), Offset(w * 0.82f, h * 0.12f), 1.6f,
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 3f)))
+                    drawCircle(col, 3.4f, Offset(w * 0.18f, h * 0.88f))
+                    drawCircle(col, 3.4f, Offset(w * 0.82f, h * 0.12f))
                 }
                 Tool.MARKER -> {
                     val p = Path().apply {
@@ -1189,19 +1249,25 @@ fun ToolIconButton(tool: Tool, selected: Boolean, pal: Palette, onClick: () -> U
 }
 
 @Composable
-fun MagnetIcon(col: Color) {
+fun MagnetIcon(col: Color, on: Boolean) {
     Canvas(Modifier.size(22.dp)) {
         val w = size.width; val h = size.height
+        // horseshoe magnet: two legs, curved base, pole caps
         val p = Path().apply {
-            moveTo(w * 0.28f, h * 0.12f)
-            lineTo(w * 0.28f, h * 0.58f)
-            arcTo(androidx.compose.ui.geometry.Rect(w * 0.28f, h * 0.36f, w * 0.72f, h * 0.80f),
+            moveTo(w * 0.30f, h * 0.10f)
+            lineTo(w * 0.30f, h * 0.55f)
+            arcTo(androidx.compose.ui.geometry.Rect(w * 0.30f, h * 0.35f, w * 0.70f, h * 0.88f),
                 180f, -180f, false)
-            lineTo(w * 0.72f, h * 0.12f)
+            lineTo(w * 0.70f, h * 0.10f)
         }
-        drawPath(p, col, style = Stroke(width = 3.4f))
-        drawLine(col, Offset(w * 0.18f, h * 0.12f), Offset(w * 0.38f, h * 0.12f), 3.4f)
-        drawLine(col, Offset(w * 0.62f, h * 0.12f), Offset(w * 0.82f, h * 0.12f), 3.4f)
+        drawPath(p, col, style = Stroke(width = 4.2f))
+        // pole caps
+        drawRect(col, Offset(w * 0.30f - 3.4f, h * 0.06f), Size(6.8f, 5f))
+        drawRect(col, Offset(w * 0.70f - 3.4f, h * 0.06f), Size(6.8f, 5f))
+        if (!on) {
+            // slash = magnet off
+            drawLine(col, Offset(w * 0.12f, h * 0.88f), Offset(w * 0.88f, h * 0.12f), 2.6f)
+        }
     }
 }
 
@@ -1213,24 +1279,25 @@ fun androidx.compose.ui.graphics.drawscope.DrawScope.drawDrawing(
     val x2 = g.xOfTime(d.t2, bars); val y2 = g.yOf(d.p2)
     val col = d.color
     val axisW = size.width - chartW
+    val dash = if (d.dashed) PathEffect.dashPathEffect(floatArrayOf(9f, 7f)) else null
     when (d.type) {
-        Tool.TREND -> drawLine(col, Offset(x1, y1), Offset(x2, y2), strokeWidth = d.width)
+        Tool.TREND -> drawLine(col, Offset(x1, y1), Offset(x2, y2), strokeWidth = d.width, pathEffect = dash)
         Tool.HLINE -> {
             drawLine(col, Offset(0f, y1), Offset(chartW, y1), strokeWidth = d.width,
-                pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f)))
+                pathEffect = dash)
             drawRect(col, Offset(chartW, y1 - 11f), Size(axisW, 22f))
             drawText(measurer, fmtPrice(d.p1), Offset(chartW + 6f, y1 - 14f),
                 TextStyle(color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold))
         }
         Tool.VLINE -> {
             drawLine(col, Offset(x1, 0f), Offset(x1, g.chartH), strokeWidth = d.width,
-                pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f)))
+                pathEffect = dash)
         }
         Tool.RECT -> {
             val tl = Offset(min(x1, x2), min(y1, y2))
             val sz = Size(abs(x2 - x1), abs(y2 - y1))
             if (d.fillAlpha > 0f) drawRect(col.copy(alpha = d.fillAlpha), tl, sz)
-            drawRect(col, tl, sz, style = Stroke(width = d.width))
+            drawRect(col, tl, sz, style = Stroke(width = d.width, pathEffect = dash))
         }
         Tool.MARKER -> {
             val s = d.size
@@ -1243,13 +1310,14 @@ fun androidx.compose.ui.graphics.drawscope.DrawScope.drawDrawing(
         }
         Tool.FIB -> {
             val left = min(x1, x2)
+            val right = if (d.extendRight) chartW else max(x1, x2)
             // fill bands between levels
             if (d.fillAlpha > 0f) {
                 for (i in 0 until FIB_LEVELS.size - 1) {
                     val ya = g.yOf(d.p1 + (d.p2 - d.p1) * FIB_LEVELS[i])
                     val yb = g.yOf(d.p1 + (d.p2 - d.p1) * FIB_LEVELS[i + 1])
                     drawRect(col.copy(alpha = d.fillAlpha * (0.5f + i * 0.12f)),
-                        Offset(left, min(ya, yb)), Size(chartW - left, abs(yb - ya)))
+                        Offset(left, min(ya, yb)), Size(max(0f, right - left), abs(yb - ya)))
                 }
             }
             drawLine(col.copy(alpha = 0.6f), Offset(x1, y1), Offset(x2, y2), 1.5f,
@@ -1257,8 +1325,9 @@ fun androidx.compose.ui.graphics.drawscope.DrawScope.drawDrawing(
             for (lv in FIB_LEVELS) {
                 val price = d.p1 + (d.p2 - d.p1) * lv
                 val yy = g.yOf(price)
-                drawLine(col, Offset(left, yy), Offset(chartW, yy),
-                    strokeWidth = if (lv == 0.5 || lv == 0.618) d.width else 1.4f)
+                drawLine(col, Offset(left, yy), Offset(right, yy),
+                    strokeWidth = if (lv == 0.5 || lv == 0.618) d.width else 1.4f,
+                    pathEffect = dash)
                 val label = "${(lv * 100).let { if (it % 1.0 == 0.0) it.toInt().toString() else "%.1f".format(it) }}  ${fmtPrice(price)}"
                 drawText(measurer, label, Offset(left + 6f, yy - 16f),
                     TextStyle(color = col, fontSize = 10.sp, fontWeight = FontWeight.Bold))
