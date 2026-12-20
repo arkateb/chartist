@@ -12,6 +12,13 @@ plugins {
 // debug and release use it, so updates always install over the previous
 // version. One-time note: switching from the old random debug key to this
 // fixed key required uninstalling the old version once.
+val fixedKeystoreFile: java.io.File = run {
+    val bytes = java.util.Base64.getMimeDecoder().decode(file("keystore.b64").readText())
+    val out = layout.buildDirectory.file("chartist-fixed.jks").get().asFile
+    out.parentFile.mkdirs()
+    out.writeBytes(bytes)
+    out
+}
 
 android {
     namespace = "com.arash.chartist"
@@ -23,11 +30,21 @@ android {
         versionCode = 8
         versionName = "1.7"
     }
-    // signing override temporarily disabled for CI bisect
+    signingConfigs {
+        // Override the debug config itself with the fixed key: assembleDebug
+        // (what CI builds) then always signs with the same key.
+        getByName("debug") {
+            storeFile = fixedKeystoreFile
+            storeType = "JKS"
+            storePassword = "chartist123"
+            keyAlias = "chartist"
+            keyPassword = "chartist123"
+        }
+    }
     buildTypes {
         release {
             isMinifyEnabled = false
-            // signingConfig disabled for bisect
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
     buildFeatures { compose = true }
