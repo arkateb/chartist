@@ -33,7 +33,7 @@ android {
     signingConfigs {
         // Override the debug config itself with the fixed key: assembleDebug
         // (what CI builds) then always signs with the same key.
-        getByName("debug") {
+        create("fixed") {
             storeFile = fixedKeystoreFile
             storeType = "JKS"
             storePassword = "chartist123"
@@ -42,9 +42,12 @@ android {
         }
     }
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("fixed")
+        }
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("fixed")
         }
     }
     buildFeatures { compose = true }
