@@ -31,21 +31,11 @@ android {
         versionCode = 8
         versionName = "1.7"
     }
-    signingConfigs {
-        // Override the debug config itself with the fixed key: assembleDebug
-        // (what CI builds) then always signs with the same key.
-        getByName("debug") {
-            storeFile = fixedKeystoreFile
-            storeType = "JKS"
-            storePassword = "chartist123"
-            keyAlias = "chartist"
-            keyPassword = "chartist123"
-        }
-    }
+    // signing override temporarily disabled for CI bisect
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            // signingConfig disabled for bisect
         }
     }
     buildFeatures { compose = true }
