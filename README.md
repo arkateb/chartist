@@ -25,3 +25,13 @@ GitHub Actions (`.github/workflows/build.yml`) builds the debug APK on every pus
 ## Roadmap
 - Windows version (separate project sharing the design)
 - Drawing tools, indicators
+
+## Signing (fixed key, from v1.7)
+Every build is signed with one fixed key so updates install over the
+previous version. The keystore is committed base64-encoded at
+`app/keystore.b64` (PKCS12, alias `chartist`, password `chartist123`) and
+decoded by `app/build.gradle.kts` at configuration time; both debug and
+release use it. This is a personal app, so the key lives in the repo on
+purpose — losing/changing it would break update installs. Switching from
+the old per-build random debug key to this fixed key required uninstalling
+the old version once (v1.7); after that, updates install over.
