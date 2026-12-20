@@ -127,7 +127,7 @@ data class Drawing(
 }
 
 val DATA_SOURCES = listOf("Biquote", "Yahoo", "Custom")
-const val APP_VERSION = "1.6"
+const val APP_VERSION = "1.7"
 
 val DEFAULT_WATCHLIST = listOf("EURUSD", "GBPUSD", "XAUUSD", "USDJPY", "USDCHF", "EURJPY", "AUDUSD", "BTCUSD", "ETHUSD")
 val CURATED = listOf(
@@ -451,7 +451,7 @@ fun ChartistApp() {
                 var showLatest by remember { mutableStateOf(false) }
                 var latestReset by remember { mutableIntStateOf(0) }
                 Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 8.dp).padding(bottom = 4.dp)) {
-                    Box(Modifier.fillMaxSize().padding(bottom = 38.dp)
+                    Box(Modifier.fillMaxSize().padding(bottom = 10.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .background(pal.panel)
                         .border(1.dp, pal.grid, RoundedCornerShape(12.dp))) {
@@ -466,7 +466,7 @@ fun ChartistApp() {
                         }
                     }
                     if (showLatest) {
-                        Box(Modifier.align(Alignment.BottomEnd).size(36.dp)
+                        Box(Modifier.align(Alignment.BottomEnd).size(32.dp)
                             .clip(RoundedCornerShape(8.dp)).background(pal.accent)
                             .clickable { latestReset++ },
                             contentAlignment = Alignment.Center) {
@@ -654,7 +654,7 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
     }
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val axisW = with(density) { 62.dp.toPx() }
+        val axisW = with(density) { 58.dp.toPx() }
         val timeH = with(density) { 21.dp.toPx() }   // time-axis labels (bottom area is purely the axis)
         val widthPx = with(density) { maxWidth.toPx() }
         val heightPx = with(density) { maxHeight.toPx() }
@@ -1826,9 +1826,7 @@ fun SettingsSheet(pal: Palette, dark: Boolean, logScale: Boolean, colorIdx: Int,
             }
             Spacer(Modifier.height(8.dp))
             when (dataSource) {
-                "Yahoo" -> Text("Yahoo Finance chart API. Symbols are mapped automatically " +
-                    "(EURUSD=X, gold GC=F, BTC-USD). 4h is built from 1h candles.",
-                    color = pal.muted, fontSize = 12.sp)
+                "Yahoo" -> { /* no fields */ }
                 "Custom" -> {
                     Text("Your own server. Chartist requests " +
                         "{address}/{symbol}/ohlc?interval=1h&limit=500&apikey=KEY and expects " +
@@ -1852,8 +1850,7 @@ fun SettingsSheet(pal: Palette, dark: Boolean, logScale: Boolean, colorIdx: Int,
                             unfocusedTextColor = pal.text, focusedBorderColor = pal.accent,
                             unfocusedBorderColor = pal.grid))
                 }
-                else -> Text("Biquote — forex, gold, crypto and indices, no key needed.",
-                    color = pal.muted, fontSize = 12.sp)
+                else -> { /* Biquote: no fields */ }
             }
             Spacer(Modifier.height(16.dp))
             Text("Drag with one finger to pan in any direction · pinch to zoom time · drag or pinch the price axis to scale price · long-press for crosshair, then drag it · tap a drawing to edit it, drag its handles to reshape · tap empty chart to close menus",
