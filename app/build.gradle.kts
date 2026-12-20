@@ -12,14 +12,6 @@ plugins {
 // debug and release use it, so updates always install over the previous
 // version. One-time note: switching from the old random debug key to this
 // fixed key required uninstalling the old version once.
-val fixedKeystoreFile: java.io.File = run {
-    val b64 = file("keystore.b64").readText().replace(Regex("\\s"), "")
-    val bytes = java.util.Base64.getDecoder().decode(b64)
-    val out = java.io.File(projectDir, "build/chartist-fixed.jks")
-    out.parentFile.mkdirs()
-    if (!out.exists() || !out.readBytes().contentEquals(bytes)) out.writeBytes(bytes)
-    out
-}
 
 android {
     namespace = "com.arash.chartist"
