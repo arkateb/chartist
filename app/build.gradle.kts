@@ -4,15 +4,22 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-// Release signing is read from gradle properties / environment so no keystore
-// or password is committed to the repo:
-//   CHARTIST_KEYSTORE (path), CHARTIST_KEYSTORE_PASSWORD,
-//   CHARTIST_KEY_ALIAS, CHARTIST_KEY_PASSWORD
-// Without them, builds fall back to the debug key (sideloading still works,
-// Play Protect may warn because the app is outside the Play Store).
-val keystorePath: String? = (project.findProperty("CHARTIST_KEYSTORE") as String?)
-    ?: System.getenv("CHARTIST_KEYSTORE")
-val hasReleaseKey = !keystorePath.isNullOrBlank() && file(keystorePath).exists()
+// Fixed signing key (v1.7): every CI build used to sign with a fresh random
+// debug key, so updates conflicted with the installed package. The keystore
+// is committed base64-encoded (app/keystore.b64, PKCS12, alias "chartist",
+// password "chartist123" — personal app, kept in repo on purpose so the
+// signature never changes) and decoded here at configuration time. Both
+// debug and release use it, so updates always install over the previous
+// version. One-time note: switching from the old random debug key to this
+// fixed key required uninstalling the old version once.
+val fixedKeystoreFile: java.io.File = run {
+    val b64 = file("keystore.b64").readText().replace(Regex("\\s"), "")
+    val bytes = java.util.Base64.getDecoder().decode(b64)
+    val out = java.io.File(layout.buildDirectory.get().asFile, "chartist-fixed.p12")
+    out.parentFile.mkdirs()
+    if (!out.exists() || !out.readBytes().contentEquals(bytes)) out.writeBytes(bytes)
+    out
+}
 
 android {
     namespace = "com.arash.chartist"
@@ -21,30 +28,25 @@ android {
         applicationId = "com.arash.chartist"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "1.6"
+        versionCode = 8
+        versionName = "1.7"
     }
     signingConfigs {
-        if (hasReleaseKey) {
-            create("release") {
-                storeFile = file(keystorePath!!)
-                storePassword = (project.findProperty("CHARTIST_KEYSTORE_PASSWORD") as String?)
-                    ?: System.getenv("CHARTIST_KEYSTORE_PASSWORD")
-                keyAlias = (project.findProperty("CHARTIST_KEY_ALIAS") as String?)
-                    ?: System.getenv("CHARTIST_KEY_ALIAS")
-                keyPassword = (project.findProperty("CHARTIST_KEY_PASSWORD") as String?)
-                    ?: System.getenv("CHARTIST_KEY_PASSWORD")
-            }
+        create("fixed") {
+            storeFile = fixedKeystoreFile
+            storeType = "PKCS12"
+            storePassword = "chartist123"
+            keyAlias = "chartist"
+            keyPassword = "chartist123"
         }
     }
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = if (hasReleaseKey) signingConfigs.getByName("release")
-                else signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("fixed")
         }
         debug {
-            if (hasReleaseKey) signingConfig = signingConfigs.getByName("release")
+            signingConfig = signingConfigs.getByName("fixed")
         }
     }
     buildFeatures { compose = true }
