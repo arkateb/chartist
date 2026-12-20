@@ -6,7 +6,7 @@ plugins {
 
 // Fixed signing key (v1.7): every CI build used to sign with a fresh random
 // debug key, so updates conflicted with the installed package. The keystore
-// is committed base64-encoded (app/keystore.b64, PKCS12, alias "chartist",
+// is committed base64-encoded (app/keystore.b64, JKS, alias "chartist",
 // password "chartist123" — personal app, kept in repo on purpose so the
 // signature never changes) and decoded here at configuration time. Both
 // debug and release use it, so updates always install over the previous
@@ -15,7 +15,7 @@ plugins {
 val fixedKeystoreFile: java.io.File = run {
     val b64 = file("keystore.b64").readText().replace(Regex("\\s"), "")
     val bytes = java.util.Base64.getDecoder().decode(b64)
-    val out = java.io.File(layout.buildDirectory.get().asFile, "chartist-fixed.p12")
+    val out = java.io.File(projectDir, "build/chartist-fixed.jks")
     out.parentFile.mkdirs()
     if (!out.exists() || !out.readBytes().contentEquals(bytes)) out.writeBytes(bytes)
     out
@@ -34,7 +34,6 @@ android {
     signingConfigs {
         create("fixed") {
             storeFile = fixedKeystoreFile
-            storeType = "PKCS12"
             storePassword = "chartist123"
             keyAlias = "chartist"
             keyPassword = "chartist123"
