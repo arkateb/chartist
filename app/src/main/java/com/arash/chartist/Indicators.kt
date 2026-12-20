@@ -21,7 +21,7 @@ import kotlin.math.abs
 
 // ---------- Indicator engine (built-in) + basic MQL4/MQL5 converter ----------
 
-enum class IndType { SMA, EMA, RSI, MACD, BOLL }
+enum class IndType { SMA, EMA, RSI, MACD, BOLL, ARASH }
 
 data class IndicatorConfig(
     val type: IndType,
@@ -40,6 +40,7 @@ data class IndicatorConfig(
             IndType.RSI -> "RSI($period)"
             IndType.MACD -> "MACD($period,$period2,$signal)"
             IndType.BOLL -> "Bollinger($period, $deviation)"
+            IndType.ARASH -> "Arash Pattern"
         }
     fun serialize(): String = "${type.name},$period,$period2,$signal,$deviation,$colorIdx,$source"
     companion object {
@@ -141,6 +142,133 @@ fun bollingerSeries(values: List<Double>, period: Int, deviation: Double):
         lower[i] = m - deviation * sd
     }
     return Triple(mid, upper, lower)
+}
+
+// ---------- Arash Pattern (port of ArashPattern.mq4 v1.05) ----------
+// Both legs (extreme + recent run-start), either confirms; standard +
+// self-swing forms; k<=3; strong confirming candle (body>=50% of range,
+// opposite shadow<=30%); first-close from the level candle; level = open
+// of first in-leg-direction candle. Only closed candles: the last
+// (forming) bar never confirms, so signals never repaint.
+
+data class PatternSignal(val bullish: Boolean, val levelIdx: Int,
+                         val confirmIdx: Int, val level: Double, val selfSwing: Boolean)
+
+private fun isSwingLow(b: List<Bar>, i: Int): Boolean =
+    i in 1 until b.size - 1 && b[i].low < b[i - 1].low && b[i].low < b[i + 1].low
+
+private fun isSwingHigh(b: List<Bar>, i: Int): Boolean =
+    i in 1 until b.size - 1 && b[i].high > b[i - 1].high && b[i].high > b[i + 1].high
+
+/** Evaluate one leg candidate A..legEnd for confirming candle c. Returns levelIdx to level. */
+private fun evalLeg(b: List<Bar>, bullish: Boolean, a: Int, legEnd: Int, c: Int): Pair<Int, Double>? {
+    if (a < 0) return null
+    var lvl = -1
+    for (j in a..legEnd) {
+        if (bullish && b[j].close < b[j].open) { lvl = j; break }
+        if (!bullish && b[j].close > b[j].open) { lvl = j; break }
+    }
+    if (lvl < 0) return null
+    val level = b[lvl].open
+    for (j in lvl until c) {
+        if (bullish && b[j].close > level) return null
+        if (!bullish && b[j].close < level) return null
+    }
+    if (bullish && b[c].close <= level) return null
+    if (!bullish && b[c].close >= level) return null
+    return lvl to level
+}
+
+/** Both leg candidates before anchor (S standard, C self-swing); recent level wins. */
+private fun evalBothLegs(b: List<Bar>, bullish: Boolean, anchor: Int, legEnd: Int, c: Int): Pair<Int, Double>? {
+    // Extreme leg: highest swing high / lowest swing low before anchor,
+    // stopping beyond the anchor extreme.
+    var aExtreme = -1
+    var j = anchor - 1
+    while (j >= 1) {
+        if (bullish) {
+            if (b[j].low < b[anchor].low) break
+            if (isSwingHigh(b, j) && (aExtreme < 0 || b[j].high > b[aExtreme].high)) aExtreme = j
+        } else {
+            if (b[j].high > b[anchor].high) break
+            if (isSwingLow(b, j) && (aExtreme < 0 || b[j].low < b[aExtreme].low)) aExtreme = j
+        }
+        j--
+    }
+    // Recent leg: most recent swing before anchor, walked back to the first
+    // candle of the consecutive in-leg-direction run ending at that swing.
+    var aRecent = -1
+    j = anchor - 1
+    while (j >= 1) {
+        if (bullish && isSwingHigh(b, j)) { aRecent = j; break }
+        if (!bullish && isSwingLow(b, j)) { aRecent = j; break }
+        j--
+    }
+    if (aRecent >= 0) {
+        val swingInLeg = if (bullish) b[aRecent].close < b[aRecent].open
+                         else b[aRecent].close > b[aRecent].open
+        if (swingInLeg) {
+            while (aRecent - 1 >= 0) {
+                val older = aRecent - 1
+                val olderInLeg = if (bullish) b[older].close < b[older].open
+                                 else b[older].close > b[older].open
+                if (!olderInLeg) break
+                aRecent = older
+            }
+        }
+    }
+    val passRecent = evalLeg(b, bullish, aRecent, legEnd, c)
+    if (passRecent != null) return passRecent
+    return evalLeg(b, bullish, aExtreme, legEnd, c)
+}
+
+private fun strongCandle(b: List<Bar>, c: Int, bullish: Boolean): Boolean {
+    val range = b[c].high - b[c].low
+    if (range <= 0.0) return false
+    if (bullish && b[c].close <= b[c].open) return false
+    if (!bullish && b[c].close >= b[c].open) return false
+    if (abs(b[c].close - b[c].open) / range < 0.50) return false
+    val shadow = if (bullish) b[c].high - b[c].close else b[c].close - b[c].low
+    return shadow / range <= 0.30
+}
+
+fun detectArashPattern(bars: List<Bar>): List<PatternSignal> {
+    val out = mutableListOf<PatternSignal>()
+    if (bars.size < 10) return out
+    val lastClosed = bars.size - 2 // last bar is still forming
+    for (c in 1..lastClosed) {
+        for (bullish in listOf(true, false)) {
+            if (!strongCandle(bars, c, bullish)) continue
+            // Standard form: most recent swing S before C, k = c - s <= 3
+            var s = -1
+            var j = c - 1
+            while (j >= 1) {
+                if (bullish && isSwingLow(bars, j)) { s = j; break }
+                if (!bullish && isSwingHigh(bars, j)) { s = j; break }
+                j--
+            }
+            var signal: PatternSignal? = null
+            if (s >= 0 && c - s in 1..3) {
+                evalBothLegs(bars, bullish, s, s, c)?.let { (lvl, level) ->
+                    signal = PatternSignal(bullish, lvl, c, level, false)
+                }
+            }
+            // Self-swing form: C itself is the swing; right neighbour must be closed
+            if (signal == null && c + 1 <= lastClosed) {
+                val selfSwing = if (bullish)
+                    bars[c].low < bars[c - 1].low && bars[c].low < bars[c + 1].low
+                else
+                    bars[c].high > bars[c - 1].high && bars[c].high > bars[c + 1].high
+                if (selfSwing) {
+                    evalBothLegs(bars, bullish, c, c, c)?.let { (lvl, level) ->
+                        signal = PatternSignal(bullish, lvl, c, level, true)
+                    }
+                }
+            }
+            signal?.let { out.add(it) }
+        }
+    }
+    return out
 }
 
 // ---------- Basic MQL4 / MQL5 converter ----------
@@ -245,6 +373,16 @@ fun IndicatorsSheet(pal: Palette, active: List<IndicatorConfig>, onDismiss: () -
                 IndChip(pal, "MACD") { onChange(active + IndicatorConfig(IndType.MACD, 12, 26, 9, colorIdx = active.size % 6)) }
                 IndChip(pal, "Bollinger 20") { onChange(active + IndicatorConfig(IndType.BOLL, 20, colorIdx = active.size % 6)) }
             }
+            Spacer(Modifier.height(8.dp))
+            val arashOn = active.any { it.type == IndType.ARASH }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                IndChip(pal, if (arashOn) "Arash Pattern ✓" else "Arash Pattern") {
+                    if (arashOn) onChange(active.filter { it.type != IndType.ARASH })
+                    else onChange(active + IndicatorConfig(IndType.ARASH, period = 1, source = "Arash"))
+                }
+                Text("Blue line = bullish, red = bearish", color = pal.muted, fontSize = 11.sp)
+            }
             if (active.isNotEmpty()) {
                 Spacer(Modifier.height(16.dp))
                 Text("On chart", color = pal.muted, fontSize = 13.sp)
@@ -259,6 +397,16 @@ fun IndicatorsSheet(pal: Palette, active: List<IndicatorConfig>, onDismiss: () -
                         Column(Modifier.weight(1f)) {
                             Text(cfg.label, color = pal.text, fontSize = 14.sp)
                             Text(cfg.source, color = pal.muted, fontSize = 11.sp)
+                        }
+                        if (cfg.type == IndType.ARASH) {
+                            Text(if (cfg.period == 1) "Arrows: On" else "Arrows: Off",
+                                color = pal.accent, fontSize = 12.sp,
+                                modifier = Modifier.clip(RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        onChange(active.mapIndexed { j, c2 ->
+                                            if (j == i) c2.copy(period = if (c2.period == 1) 0 else 1) else c2
+                                        })
+                                    }.padding(horizontal = 8.dp, vertical = 4.dp))
                         }
                         IconButton(onClick = { onChange(active.filterIndexed { j, _ -> j != i }) }) {
                             Icon(Icons.Filled.Close, "Remove indicator", tint = pal.muted)
