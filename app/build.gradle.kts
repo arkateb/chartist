@@ -14,7 +14,7 @@ plugins {
 // fixed key required uninstalling the old version once.
 val fixedKeystoreFile: java.io.File = run {
     val bytes = java.util.Base64.getMimeDecoder().decode(file("keystore.b64").readText())
-    val out = layout.buildDirectory.file("chartist-fixed.jks").get().asFile
+    val out = layout.buildDirectory.file("chartist-fixed.p12").get().asFile
     out.parentFile.mkdirs()
     out.writeBytes(bytes)
     out
@@ -35,7 +35,7 @@ android {
         // (what CI builds) then always signs with the same key.
         create("fixed") {
             storeFile = fixedKeystoreFile
-            storeType = "JKS"
+            storeType = "PKCS12"
             storePassword = "chartist123"
             keyAlias = "chartist"
             keyPassword = "chartist123"
