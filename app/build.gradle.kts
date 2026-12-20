@@ -1,3 +1,6 @@
+import java.io.File
+import java.util.Base64
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -12,8 +15,8 @@ plugins {
 // debug and release use it, so updates always install over the previous
 // version. One-time note: switching from the old random debug key to this
 // fixed key required uninstalling the old version once.
-val fixedKeystoreFile: java.io.File = run {
-    val bytes = java.util.Base64.getMimeDecoder().decode(file("keystore.b64").readText())
+val fixedKeystoreFile: File = run {
+    val bytes = Base64.getMimeDecoder().decode(file("keystore.b64").readText())
     val out = layout.buildDirectory.file("chartist-fixed.p12").get().asFile
     out.parentFile.mkdirs()
     out.writeBytes(bytes)
