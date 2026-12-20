@@ -36,6 +36,7 @@ android {
         // (what CI builds) then always signs with the same key.
         getByName("debug") {
             storeFile = fixedKeystoreFile
+            storeType = "JKS"
             storePassword = "chartist123"
             keyAlias = "chartist"
             keyPassword = "chartist123"
