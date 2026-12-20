@@ -108,7 +108,7 @@ val DARK = Palette(Color(0xFF0B0E14), Color(0xFF131824), Color(0xFF1A2130), Colo
 val LIGHT = Palette(Color(0xFFF2F4F8), Color(0xFFFFFFFF), Color(0xFFE7EBF2), Color(0xFF141A26),
     Color(0xFF5A6478), Color(0xFFD9E0EC), Color(0xFF2962FF))
 
-enum class Tool { NONE, TREND, HLINE, VLINE, RECT, MARKER, FIB }
+enum class Tool { NONE, TREND, HLINE, VLINE, RECT, MARKER, FIB, CHANNEL }
 
 val DRAW_COLORS = listOf(
     Color(0xFFF5C542), Color(0xFF2962FF), Color(0xFFEF5350), Color(0xFF26A69A),
@@ -120,12 +120,13 @@ data class Drawing(
     val t1: Long, val p1: Double, val t2: Long, val p2: Double,
     val colorIdx: Int = 1, val width: Float = 2.5f,
     val fillAlpha: Float = 0.15f, val size: Float = 1f,
-    val dashed: Boolean = false, val extendRight: Boolean = true
+    val dashed: Boolean = false, val extendRight: Boolean = true,
+    val t3: Long = 0L, val p3: Double = 0.0
 ) {
     val color: Color get() = DRAW_COLORS[colorIdx % DRAW_COLORS.size]
 }
 
-val DATA_SOURCES = listOf("Biquote", "Twelve Data", "Yahoo Finance", "Custom API")
+val DATA_SOURCES = listOf("Biquote", "Yahoo", "Custom")
 const val APP_VERSION = "1.6"
 
 val DEFAULT_WATCHLIST = listOf("EURUSD", "GBPUSD", "XAUUSD", "USDJPY", "USDCHF", "EURJPY", "AUDUSD", "BTCUSD", "ETHUSD")
@@ -144,13 +145,19 @@ val CURATED = listOf(
 )
 
 // ---------- Data (biquote) ----------
+fun httpGet(url: String): String {
+    val conn = URL(url).openConnection() as HttpURLConnection
+    conn.connectTimeout = 10000; conn.readTimeout = 15000
+    conn.setRequestProperty("User-Agent", "Mozilla/5.0 Chartist/$APP_VERSION")
+    val code = conn.responseCode
+    val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+    val body = stream?.bufferedReader()?.use { it.readText() } ?: ""
+    if (code !in 200..299) throw Exception("HTTP $code")
+    return body
+}
+
 object Biquote {
-    private fun get(url: String): String {
-        val conn = URL(url).openConnection() as HttpURLConnection
-        conn.connectTimeout = 10000; conn.readTimeout = 15000
-        conn.setRequestProperty("User-Agent", "Chartist/$APP_VERSION")
-        return conn.inputStream.bufferedReader().use { it.readText() }
-    }
+    private fun get(url: String): String = httpGet(url)
 
     suspend fun bars(symbol: String, tf: Timeframe): List<Bar> = withContext(Dispatchers.IO) {
         val json = JSONObject(get("https://biquote.io/api/$symbol/ohlc?interval=${tf.api}&limit=${tf.limit}"))
@@ -204,9 +211,96 @@ object Biquote {
     }
 }
 
+object Yahoo {
+    fun mapSymbol(s: String): String = when (s) {
+        "XAUUSD" -> "GC=F"; "XAGUSD" -> "SI=F"; "USOIL" -> "CL=F"
+        "US30" -> "^DJI"; "US500" -> "^GSPC"; "USTEC" -> "^NDX"
+        "DE30" -> "^GDAXI"; "DXY" -> "DX-Y.NYB"
+        "BTCUSD" -> "BTC-USD"; "ETHUSD" -> "ETH-USD"; "SOLUSD" -> "SOL-USD"
+        "XRPUSD" -> "XRP-USD"; "DOGEUSD" -> "DOGE-USD"
+        else -> if (s.length == 6) "$s=X" else s
+    }
+    suspend fun bars(symbol: String, tf: Timeframe): List<Bar> = withContext(Dispatchers.IO) {
+        val (interval, range) = when (tf) {
+            Timeframe.M1 -> "1m" to "5d"; Timeframe.M5 -> "5m" to "1mo"
+            Timeframe.M15 -> "15m" to "1mo"; Timeframe.M30 -> "30m" to "3mo"
+            Timeframe.H1 -> "60m" to "1y"; Timeframe.H4 -> "60m" to "2y"
+            Timeframe.D1 -> "1d" to "5y"; Timeframe.W1 -> "1wk" to "10y"
+            Timeframe.MN -> "1mo" to "max"
+        }
+        val sym = java.net.URLEncoder.encode(mapSymbol(symbol), "UTF-8")
+        val json = JSONObject(httpGet(
+            "https://query1.finance.yahoo.com/v8/finance/chart/$sym?interval=$interval&range=$range"))
+        val result = json.getJSONObject("chart").getJSONArray("result").getJSONObject(0)
+        val ts = result.getJSONArray("timestamp")
+        val q = result.getJSONObject("indicators").getJSONArray("quote").getJSONObject(0)
+        val o = q.getJSONArray("open"); val h = q.getJSONArray("high")
+        val l = q.getJSONArray("low"); val c = q.getJSONArray("close")
+        val out = ArrayList<Bar>()
+        for (i in 0 until ts.length()) {
+            if (o.isNull(i) || h.isNull(i) || l.isNull(i) || c.isNull(i)) continue
+            out.add(Bar(ts.getLong(i) * 1000, o.getDouble(i), h.getDouble(i), l.getDouble(i), c.getDouble(i)))
+        }
+        if (out.isEmpty()) throw Exception("Yahoo: no data for $symbol")
+        if (tf == Timeframe.H4) {
+            // aggregate 1h -> 4h buckets (UTC)
+            val map = LinkedHashMap<Long, Bar>()
+            for (b in out) {
+                val k = b.time - (b.time % (4L * 3600_000L))
+                val cur = map[k]
+                map[k] = if (cur == null) Bar(k, b.open, b.high, b.low, b.close)
+                else Bar(k, cur.open, max(cur.high, b.high), min(cur.low, b.low), b.close)
+            }
+            map.values.toList()
+        } else out.takeLast(tf.limit)
+    }
+}
+
+object CustomSource {
+    // Expects a biquote-like JSON: {"bars":[{"openTime":..., "open":..,"high":..,"low":..,"close":..}]}
+    // Request: {base}/{symbol}/ohlc?interval={tf}&limit={n}&apikey={key}
+    suspend fun bars(base: String, apiKey: String, symbol: String, tf: Timeframe): List<Bar> =
+        withContext(Dispatchers.IO) {
+            val root = base.trim().trimEnd('/')
+            if (root.isBlank()) throw Exception("Custom: enter the base URL in Settings")
+            val sep = if (root.contains("?")) "&" else "?"
+            val url = "$root/$symbol/ohlc?interval=${tf.api}&limit=${tf.limit}" +
+                if (apiKey.isNotBlank()) "&apikey=${java.net.URLEncoder.encode(apiKey, "UTF-8")}" else ""
+            val json = JSONObject(httpGet(url))
+            val arr = json.optJSONArray("bars") ?: throw Exception("Custom: no bars in response")
+            val out = ArrayList<Bar>(arr.length())
+            for (i in 0 until arr.length()) {
+                val b = arr.getJSONObject(i)
+                val t = try { Instant.parse(b.getString("openTime")).toEpochMilli() }
+                        catch (e: Exception) { b.getLong("openTime") }
+                out.add(Bar(t, b.getDouble("open"), b.getDouble("high"),
+                    b.getDouble("low"), b.getDouble("close")))
+            }
+            out.sortBy { it.time }
+            if (out.isEmpty()) throw Exception("Custom: empty bars")
+            out
+        }
+}
+
+suspend fun fetchBars(source: String, customUrl: String, apiKey: String,
+                      symbol: String, tf: Timeframe): List<Bar> = when (source) {
+    "Yahoo" -> Yahoo.bars(symbol, tf)
+    "Custom" -> CustomSource.bars(customUrl, apiKey, symbol, tf)
+    else -> Biquote.bars(symbol, tf)
+}
+
 fun fmtPrice(v: Double): String = when {
     abs(v) >= 1000 -> "%,.2f".format(v)
     abs(v) >= 10 -> "%.3f".format(v)
+    else -> "%.5f".format(v)
+}
+
+fun fmtAxisPrice(v: Double, range: Double): String = when {
+    range >= 200 -> "%,.0f".format(v)
+    range >= 20 -> "%,.1f".format(v)
+    range >= 2 -> "%.2f".format(v)
+    range >= 0.2 -> "%.3f".format(v)
+    range >= 0.02 -> "%.4f".format(v)
     else -> "%.5f".format(v)
 }
 
@@ -229,8 +323,13 @@ fun ChartistApp() {
     var colorIdx by remember { mutableIntStateOf(prefs.getInt("colors", 0).coerceIn(0, COLOR_PRESETS.size - 1)) }
     // Light theme is the default on first launch
     var dark by remember { mutableStateOf(prefs.getBoolean("dark", false)) }
-    var dataSource by remember { mutableStateOf(prefs.getString("source", "Biquote") ?: "Biquote") }
+    var dataSource by remember { mutableStateOf(when (prefs.getString("source", "Biquote")) {
+        "Yahoo", "Yahoo Finance" -> "Yahoo"
+        "Custom", "Custom API" -> "Custom"
+        else -> "Biquote"
+    }) }
     var apiKey by remember { mutableStateOf(prefs.getString("apikey", "") ?: "") }
+    var customUrl by remember { mutableStateOf(prefs.getString("customurl", "") ?: "") }
     var watchlist by remember {
         mutableStateOf((prefs.getString("watchlist", null)?.split(",")?.filter { it.isNotBlank() } ?: DEFAULT_WATCHLIST))
     }
@@ -259,10 +358,10 @@ fun ChartistApp() {
         }
     }
 
-    LaunchedEffect(symbol, tf, logScale, colorIdx, watchlist, dark, dataSource, apiKey, indicators) {
+    LaunchedEffect(symbol, tf, logScale, colorIdx, watchlist, dark, dataSource, apiKey, customUrl, indicators) {
         prefs.edit().putString("symbol", symbol).putInt("tf", tf.ordinal)
             .putBoolean("log", logScale).putInt("colors", colorIdx)
-            .putBoolean("dark", dark).putString("source", dataSource).putString("apikey", apiKey)
+            .putBoolean("dark", dark).putString("source", dataSource).putString("apikey", apiKey).putString("customurl", customUrl)
             .putString("watchlist", watchlist.joinToString(","))
             .putString("indicators", indicators.joinToString(";") { it.serialize() }).apply()
     }
@@ -277,13 +376,13 @@ fun ChartistApp() {
         prefs.edit().putString("draw_${symbol}_${tf.label}", serializeDrawings(list)).apply()
     }
 
-    LaunchedEffect(symbol, tf) {
+    LaunchedEffect(symbol, tf, dataSource, apiKey, customUrl) {
         loading = true; error = null; bars = emptyList()
         while (isActive) {
             try {
-                bars = Biquote.bars(symbol, tf); error = null
+                bars = fetchBars(dataSource, customUrl, apiKey, symbol, tf); error = null
             } catch (e: Exception) {
-                if (bars.isEmpty()) error = "Data unavailable — check connection"
+                if (bars.isEmpty()) error = "$dataSource data unavailable: ${e.message ?: "check connection/settings"}"
             }
             loading = false
             delay(15_000)
@@ -351,8 +450,8 @@ fun ChartistApp() {
                 // Chart inside a defined frame; go-to-latest sits OUTSIDE the frame
                 var showLatest by remember { mutableStateOf(false) }
                 var latestReset by remember { mutableIntStateOf(0) }
-                Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 8.dp).padding(bottom = 8.dp)) {
-                    Box(Modifier.fillMaxSize().padding(bottom = 46.dp)
+                Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 8.dp).padding(bottom = 4.dp)) {
+                    Box(Modifier.fillMaxSize().padding(bottom = 38.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .background(pal.panel)
                         .border(1.dp, pal.grid, RoundedCornerShape(12.dp))) {
@@ -367,38 +466,35 @@ fun ChartistApp() {
                         }
                     }
                     if (showLatest) {
-                        Row(Modifier.align(Alignment.BottomEnd)
-                            .clip(RoundedCornerShape(10.dp)).background(pal.accent)
-                            .clickable { latestReset++ }
-                            .padding(horizontal = 14.dp, vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.align(Alignment.BottomEnd).size(36.dp)
+                            .clip(RoundedCornerShape(8.dp)).background(pal.accent)
+                            .clickable { latestReset++ },
+                            contentAlignment = Alignment.Center) {
                             Icon(Icons.Filled.PlayArrow, contentDescription = "Go to latest candle",
-                                tint = Color.White, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Latest", color = Color.White, fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold)
+                                tint = Color.White, modifier = Modifier.size(20.dp))
                         }
                     }
                 }
             }
         }
         if (showSymbols) SymbolSheet(pal, onDismiss = { showSymbols = false }) { s -> symbol = s; showSymbols = false }
-        if (showWatchlist) WatchlistSheet(pal, watchlist, symbol, onDismiss = { showWatchlist = false },
+        if (showWatchlist) WatchlistSheet(pal, watchlist, symbol, dataSource, customUrl, apiKey, onDismiss = { showWatchlist = false },
             onPick = { symbol = it; showWatchlist = false },
             onRemove = { watchlist = watchlist - it },
             onAdd = { showWatchlist = false; showSymbols = true })
         if (showIndicators) IndicatorsSheet(pal, indicators, onDismiss = { showIndicators = false },
             onChange = { indicators = it })
-        if (showSettings) SettingsSheet(pal, dark, logScale, colorIdx, dataSource, apiKey,
+        if (showSettings) SettingsSheet(pal, dark, logScale, colorIdx, dataSource, apiKey, customUrl,
             onDismiss = { showSettings = false },
             onDark = { dark = it }, onLog = { logScale = it }, onColors = { colorIdx = it },
-            onSource = { dataSource = it }, onApiKey = { apiKey = it })
+            onSource = { dataSource = it }, onApiKey = { apiKey = it },
+            onCustomUrl = { customUrl = it })
     }
 }
 
 fun serializeDrawings(list: List<Drawing>): String =
     list.joinToString(";") {
-        "${it.type.name},${it.t1},${it.p1},${it.t2},${it.p2},${it.id},${it.colorIdx},${it.width},${it.fillAlpha},${it.size},${if (it.dashed) 1 else 0},${if (it.extendRight) 1 else 0}"
+        "${it.type.name},${it.t1},${it.p1},${it.t2},${it.p2},${it.id},${it.colorIdx},${it.width},${it.fillAlpha},${it.size},${if (it.dashed) 1 else 0},${if (it.extendRight) 1 else 0},${it.t3},${it.p3}"
     }
 
 fun parseDrawings(s: String): List<Drawing> {
@@ -411,7 +507,9 @@ fun parseDrawings(s: String): List<Drawing> {
                     f[3].toLong(), f[4].toDouble(), f[6].toInt(), f[7].toFloat(), f[8].toFloat(), f[9].toFloat(),
                     dashed = f.getOrNull(10) == "1" ||
                         (f.size < 11 && Tool.valueOf(f[0]) in listOf(Tool.HLINE, Tool.VLINE)),
-                    extendRight = f.getOrNull(11) != "0")
+                    extendRight = f.getOrNull(11) != "0",
+                    t3 = f.getOrNull(12)?.toLongOrNull() ?: 0L,
+                    p3 = f.getOrNull(13)?.toDoubleOrNull() ?: 0.0)
                 f.size == 5 -> Drawing(part.hashCode().toLong(), Tool.valueOf(f[0]), f[1].toLong(),
                     f[2].toDouble(), f[3].toLong(), f[4].toDouble())
                 else -> null
@@ -556,8 +654,8 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
     }
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val axisW = with(density) { 76.dp.toPx() }
-        val timeH = with(density) { 28.dp.toPx() }   // time-axis labels (bottom area is purely the axis)
+        val axisW = with(density) { 62.dp.toPx() }
+        val timeH = with(density) { 21.dp.toPx() }   // time-axis labels (bottom area is purely the axis)
         val widthPx = with(density) { maxWidth.toPx() }
         val heightPx = with(density) { maxHeight.toPx() }
         val chartW = widthPx - axisW
@@ -634,6 +732,8 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                 Tool.VLINE -> listOf(Offset(x1, 56f))
                 Tool.MARKER -> listOf(Offset(x1, y1))
                 Tool.RECT -> listOf(Offset(x1, y1), Offset(x2, y2), Offset(x1, y2), Offset(x2, y1))
+                Tool.CHANNEL -> listOf(Offset(x1, y1), Offset(x2, y2),
+                    Offset(g.xOfTime(d.t3, b), g.yOf(d.p3)))
                 else -> listOf(Offset(x1, y1), Offset(x2, y2))
             }
         }
@@ -650,6 +750,15 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                     Tool.RECT -> pos.x in min(x1, x2) - 14f..max(x1, x2) + 14f &&
                         pos.y in min(y1, y2) - 14f..max(y1, y2) + 14f
                     Tool.MARKER -> (pos - Offset(x1, y1)).getDistance() < 40f * d.size
+                    Tool.CHANNEL -> {
+                        val dp = channelOffset(d)
+                        distToSegment(pos, Offset(x1, y1), Offset(x2, y2)) < 26f ||
+                        distToSegment(pos, Offset(x1, g.yOf(d.p1 + dp)),
+                            Offset(x2, g.yOf(d.p2 + dp))) < 26f ||
+                        (pos.x in min(x1, x2)..max(x1, x2) &&
+                         pos.y in min(min(y1, y2), min(g.yOf(d.p1 + dp), g.yOf(d.p2 + dp)))..
+                                   max(max(y1, y2), max(g.yOf(d.p1 + dp), g.yOf(d.p2 + dp))))
+                    }
                     Tool.FIB -> FIB_LEVELS.any { lv ->
                         abs(pos.y - g.yOf(d.p1 + (d.p2 - d.p1) * lv)) < 18f &&
                             pos.x in min(x1, x2) - 10f..max(chartW, max(x1, x2))
@@ -739,6 +848,10 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                                             val (t, p) = snapPoint(upPos)
                                             val d = pv.copy(
                                                 id = System.currentTimeMillis(),
+                                                t3 = if (toolState.value == Tool.CHANNEL) (pv.t1 + t) / 2 else 0L,
+                                                p3 = if (toolState.value == Tool.CHANNEL)
+                                                    (pv.p1 + p) / 2 + abs(p - pv.p1) * 0.35 +
+                                                        (geomState.value.hi - geomState.value.lo) * 0.04 else 0.0,
                                                 dashed = toolState.value in listOf(Tool.HLINE, Tool.VLINE),
                                                 t2 = if (singleTapTool) pv.t1 else t,
                                                 p2 = if (singleTapTool) pv.p1 else p)
@@ -840,6 +953,7 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                                         d.type == Tool.HLINE -> d.copy(p1 = p, p2 = p)
                                         d.type == Tool.VLINE -> d.copy(t1 = t, t2 = t)
                                         d.type == Tool.MARKER -> d.copy(t1 = t, p1 = p, t2 = t, p2 = p)
+                                        d.type == Tool.CHANNEL && handleIdx == 2 -> d.copy(t3 = t, p3 = p)
                                         d.type == Tool.RECT && handleIdx == 2 -> d.copy(t1 = t, p2 = p)
                                         d.type == Tool.RECT && handleIdx == 3 -> d.copy(t2 = t, p1 = p)
                                         handleIdx == 0 -> d.copy(t1 = t, p1 = p)
@@ -857,7 +971,9 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                                     val dp = g.priceAt(pos.y) - g.priceAt(lastPos.y)
                                     var nd = d.copy(
                                         t1 = d.t1 + dt, t2 = d.t2 + dt,
-                                        p1 = d.p1 + dp, p2 = d.p2 + dp)
+                                        p1 = d.p1 + dp, p2 = d.p2 + dp,
+                                        t3 = if (d.t3 != 0L) d.t3 + dt else 0L,
+                                        p3 = if (d.t3 != 0L) d.p3 + dp else 0.0)
                                     if (magnetState.value && barsState.value.isNotEmpty()) {
                                         val b = barsState.value
                                         if (d.type == Tool.VLINE) {
@@ -896,11 +1012,11 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                 if (chartW <= 0 || chartH <= 0 || bars.isEmpty()) return@Canvas
                 val g = geom
                 // Grid + price labels (right axis, inside the frame)
-                for (p in niceSteps(lo, hi, 6, logScale)) {
+                for (p in niceSteps(lo, hi, 9, logScale)) {
                     val yy = g.yOf(p)
                     if (yy < 0 || yy > chartH) continue
                     drawLine(pal.grid, Offset(0f, yy), Offset(chartW, yy), strokeWidth = 1f)
-                    drawAxisLabel(measurer, fmtPrice(p), chartW, yy, null, pal.muted)
+                    drawAxisLabel(measurer, fmtAxisPrice(p, hi - lo), chartW, yy, null, pal.muted)
                 }
                 drawLine(pal.grid, Offset(chartW, 0f), Offset(chartW, chartH), strokeWidth = 1f)
                 drawLine(pal.grid, Offset(0f, chartH), Offset(chartW, chartH), strokeWidth = 1f)
@@ -1057,12 +1173,15 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                 }
                 // Time labels (bottom axis, inside the frame, spacing by zoom)
                 val axisTop = chartH + oscH
-                val fmt = when (tf) {
-                    Timeframe.W1, Timeframe.MN -> DateTimeFormatter.ofPattern("MMM yy")
-                    Timeframe.D1 -> DateTimeFormatter.ofPattern("dd MMM")
+                val fmt = when {
+                    tf == Timeframe.W1 || tf == Timeframe.MN -> DateTimeFormatter.ofPattern("MMM yy")
+                    tf == Timeframe.D1 -> DateTimeFormatter.ofPattern("dd MMM")
+                    candleW < 3.5f -> DateTimeFormatter.ofPattern("dd MMM")
+                    candleW < 6f -> DateTimeFormatter.ofPattern("dd HH:mm")
                     else -> DateTimeFormatter.ofPattern("HH:mm")
                 }
-                val labelEvery = max(1, ceil(78f / candleW).toInt())
+                // keep at least ~66px between labels at any zoom: never overlap
+                val labelEvery = max(1, ceil(66f / candleW).toInt())
                 for (i in firstIdx until endIdx) {
                     if (i % labelEvery != 0) continue
                     val cx = g.xOf(i)
@@ -1071,7 +1190,7 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                     val txt = Instant.ofEpochMilli(bars[i].time).atZone(zone).format(fmt)
                     val w = measurer.measure(txt, labelStyle).size.width
                     val lx = (cx - w / 2f).coerceIn(4.dp.toPx(), max(4.dp.toPx(), widthPx - w - 4.dp.toPx()))
-                    drawText(measurer, txt, Offset(lx, axisTop + 6.dp.toPx()), labelStyle)
+                    drawText(measurer, txt, Offset(lx, axisTop + 3.dp.toPx()), labelStyle)
                 }
                 drawLine(pal.grid, Offset(0f, axisTop + timeH), Offset(widthPx, axisTop + timeH), strokeWidth = 1f)
                 // Crosshair (free in both directions)
@@ -1145,6 +1264,7 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                         ToolIconButton(Tool.RECT, tool == Tool.RECT, pal) { onToolChange(Tool.RECT); showTools = false }
                         ToolIconButton(Tool.FIB, tool == Tool.FIB, pal) { onToolChange(Tool.FIB); showTools = false }
                         ToolIconButton(Tool.MARKER, tool == Tool.MARKER, pal) { onToolChange(Tool.MARKER); showTools = false }
+                        ToolIconButton(Tool.CHANNEL, tool == Tool.CHANNEL, pal) { onToolChange(Tool.CHANNEL); showTools = false }
                         // Magnet toggle
                         Box(Modifier.size(40.dp).clip(RoundedCornerShape(9.dp))
                             .background(if (magnet) pal.accent else pal.panel)
@@ -1214,7 +1334,7 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                         }
                         updateDrawing(d.copy(width = next))
                     }
-                    if (d.type == Tool.RECT || d.type == Tool.FIB) {
+                    if (d.type == Tool.RECT || d.type == Tool.FIB || d.type == Tool.CHANNEL) {
                         EditIconButton(pal, "fill", if (d.fillAlpha > 0f) 1f else 0f) {
                             val next = when {
                                 d.fillAlpha < 0.05f -> 0.15f
@@ -1368,6 +1488,13 @@ fun ToolIconButton(tool: Tool, selected: Boolean, pal: Palette, onClick: () -> U
                     drawCircle(col, 3.4f, Offset(w * 0.18f, h * 0.88f))
                     drawCircle(col, 3.4f, Offset(w * 0.82f, h * 0.12f))
                 }
+                Tool.CHANNEL -> {
+                    drawLine(col, Offset(w * 0.12f, h * 0.78f), Offset(w * 0.88f, h * 0.38f), sw)
+                    drawLine(col, Offset(w * 0.12f, h * 0.52f), Offset(w * 0.88f, h * 0.12f), sw)
+                    drawCircle(col, 3f, Offset(w * 0.12f, h * 0.78f))
+                    drawCircle(col, 3f, Offset(w * 0.88f, h * 0.38f))
+                    drawCircle(col, 3f, Offset(w * 0.5f, h * 0.32f))
+                }
                 Tool.MARKER -> {
                     val p = Path().apply {
                         moveTo(w * 0.5f, h * 0.88f); lineTo(w * 0.22f, h * 0.42f)
@@ -1479,6 +1606,20 @@ fun androidx.compose.ui.graphics.drawscope.DrawScope.drawDrawing(
                     TextStyle(color = col, fontSize = 10.sp, fontWeight = FontWeight.Bold))
             }
         }
+        Tool.CHANNEL -> {
+            val dp = channelOffset(d)
+            val ay1 = g.yOf(d.p1 + dp); val ay2 = g.yOf(d.p2 + dp)
+            if (d.fillAlpha > 0f) {
+                val fill = Path().apply {
+                    moveTo(x1, y1); lineTo(x2, y2); lineTo(x2, ay2); lineTo(x1, ay1); close()
+                }
+                drawPath(fill, col.copy(alpha = d.fillAlpha))
+            }
+            drawLine(col, Offset(x1, y1), Offset(x2, y2), strokeWidth = d.width, pathEffect = dash)
+            drawLine(col, Offset(x1, ay1), Offset(x2, ay2), strokeWidth = d.width, pathEffect = dash)
+            drawLine(col.copy(alpha = 0.45f), Offset(x1, (y1 + ay1) / 2), Offset(x2, (y2 + ay2) / 2),
+                strokeWidth = 1.2f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 5f)))
+        }
         Tool.NONE -> {}
     }
     if (isSelected && d.type != Tool.HLINE && d.type != Tool.VLINE) {
@@ -1488,6 +1629,13 @@ fun androidx.compose.ui.graphics.drawscope.DrawScope.drawDrawing(
             Size(abs(x2 - x1) + 12f, abs(y2 - y1) + 12f),
             style = Stroke(width = 1.2f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 5f))))
     }
+}
+
+/** Price offset of a channel's parallel line from its main line. */
+fun channelOffset(d: Drawing): Double {
+    if (d.t2 == d.t1) return d.p3 - d.p1
+    val frac = (d.t3 - d.t1).toDouble() / (d.t2 - d.t1).toDouble()
+    return d.p3 - (d.p1 + (d.p2 - d.p1) * frac)
 }
 
 fun niceSteps(lo: Double, hi: Double, target: Int, log: Boolean): List<Double> {
@@ -1552,14 +1700,15 @@ fun SymbolSheet(pal: Palette, onDismiss: () -> Unit, onPick: (String) -> Unit) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun WatchlistSheet(pal: Palette, list: List<String>, current: String, onDismiss: () -> Unit,
+fun WatchlistSheet(pal: Palette, list: List<String>, current: String,
+                   dataSource: String, customUrl: String, apiKey: String, onDismiss: () -> Unit,
                    onPick: (String) -> Unit, onRemove: (String) -> Unit, onAdd: () -> Unit) {
     var prices by remember { mutableStateOf<Map<String, Pair<Double, Double>>>(emptyMap()) }
     LaunchedEffect(list) {
         val m = mutableMapOf<String, Pair<Double, Double>>()
         for (s in list) {
             try {
-                val b = Biquote.bars(s, Timeframe.H1)
+                val b = fetchBars(dataSource, customUrl, apiKey, s, Timeframe.H1)
                 if (b.size >= 2) m[s] = b.last().close to (b.last().close - b[b.size - 2].close) / b[b.size - 2].close * 100
             } catch (_: Exception) { }
         }
@@ -1612,11 +1761,11 @@ fun Segmented(pal: Palette, options: List<Pair<Boolean, String>>, selected: Bool
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsSheet(pal: Palette, dark: Boolean, logScale: Boolean, colorIdx: Int,
-                  dataSource: String, apiKey: String, onDismiss: () -> Unit,
+                  dataSource: String, apiKey: String, customUrl: String, onDismiss: () -> Unit,
                   onDark: (Boolean) -> Unit, onLog: (Boolean) -> Unit, onColors: (Int) -> Unit,
-                  onSource: (String) -> Unit, onApiKey: (String) -> Unit) {
+                  onSource: (String) -> Unit, onApiKey: (String) -> Unit,
+                  onCustomUrl: (String) -> Unit) {
     var colorsOpen by remember { mutableStateOf(false) }
-    var sourceOpen by remember { mutableStateOf(false) }
     val scrollState = rememberScrollState()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = pal.panel, sheetState = sheetState) {
@@ -1662,41 +1811,50 @@ fun SettingsSheet(pal: Palette, dark: Boolean, logScale: Boolean, colorIdx: Int,
                 }
             }
             Spacer(Modifier.height(20.dp))
-            // Data source: collapsible selector + API key (prepared for later sources)
+            // Data source: three modes — Biquote / Yahoo / Custom
             Text("Data source", color = pal.muted, fontSize = 13.sp)
             Spacer(Modifier.height(6.dp))
-            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(pal.panel2)
-                .clickable { sourceOpen = !sourceOpen }.padding(12.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                Text(dataSource, color = pal.text, modifier = Modifier.weight(1f))
-                Icon(if (sourceOpen) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
-                    contentDescription = "Data source", tint = pal.muted)
-            }
-            if (sourceOpen) {
-                Spacer(Modifier.height(6.dp))
-                DATA_SOURCES.forEach { s ->
-                    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
-                        .background(if (s == dataSource) pal.panel2 else Color.Transparent)
-                        .clickable { onSource(s); sourceOpen = false }.padding(10.dp),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        Text(s, color = pal.text, modifier = Modifier.weight(1f))
-                        if (s != "Biquote") Text("soon", color = pal.muted, fontSize = 11.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                DATA_SOURCES.forEach { src ->
+                    Box(Modifier.clip(RoundedCornerShape(8.dp))
+                        .background(if (dataSource == src) pal.accent else pal.panel2)
+                        .clickable { onSource(src) }
+                        .padding(horizontal = 16.dp, vertical = 8.dp)) {
+                        Text(src, color = if (dataSource == src) Color.White else pal.muted)
                     }
                 }
             }
-            if (dataSource != "Biquote") {
-                Spacer(Modifier.height(6.dp))
-                Text("$dataSource is not connected yet — Biquote stays active for now.",
+            Spacer(Modifier.height(8.dp))
+            when (dataSource) {
+                "Yahoo" -> Text("Yahoo Finance chart API. Symbols are mapped automatically " +
+                    "(EURUSD=X, gold GC=F, BTC-USD). 4h is built from 1h candles.",
+                    color = pal.muted, fontSize = 12.sp)
+                "Custom" -> {
+                    Text("Your own server. Chartist requests " +
+                        "{address}/{symbol}/ohlc?interval=1h&limit=500&apikey=KEY and expects " +
+                        "biquote-like JSON: {\"bars\":[{\"openTime\":\"...\",\"open\":0,\"high\":0,\"low\":0,\"close\":0}]}",
+                        color = pal.muted, fontSize = 12.sp)
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(customUrl, onCustomUrl,
+                        label = { Text("Address (base URL)", color = pal.muted) },
+                        placeholder = { Text("https://example.com/api", color = pal.muted) },
+                        singleLine = true, modifier = Modifier.fillMaxWidth(),
+                        colors = OutlinedTextFieldDefaults.colors(focusedTextColor = pal.text,
+                            unfocusedTextColor = pal.text, focusedBorderColor = pal.accent,
+                            unfocusedBorderColor = pal.grid))
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(apiKey, onApiKey, label = { Text("API key", color = pal.muted) },
+                        placeholder = { Text("Paste API key (stored on this device)", color = pal.muted) },
+                        singleLine = true, modifier = Modifier.fillMaxWidth(),
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        colors = OutlinedTextFieldDefaults.colors(focusedTextColor = pal.text,
+                            unfocusedTextColor = pal.text, focusedBorderColor = pal.accent,
+                            unfocusedBorderColor = pal.grid))
+                }
+                else -> Text("Biquote — forex, gold, crypto and indices, no key needed.",
                     color = pal.muted, fontSize = 12.sp)
             }
-            Spacer(Modifier.height(12.dp))
-            OutlinedTextField(apiKey, onApiKey, label = { Text("API key", color = pal.muted) },
-                placeholder = { Text("Paste API key (stored on this device)", color = pal.muted) },
-                singleLine = true, modifier = Modifier.fillMaxWidth(),
-                visualTransformation = PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                colors = OutlinedTextFieldDefaults.colors(focusedTextColor = pal.text, unfocusedTextColor = pal.text,
-                    focusedBorderColor = pal.accent, unfocusedBorderColor = pal.grid))
             Spacer(Modifier.height(16.dp))
             Text("Drag with one finger to pan in any direction · pinch to zoom time · drag or pinch the price axis to scale price · long-press for crosshair, then drag it · tap a drawing to edit it, drag its handles to reshape · tap empty chart to close menus",
                 color = pal.muted, fontSize = 12.sp)
