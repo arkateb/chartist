@@ -126,7 +126,7 @@ data class Drawing(
 }
 
 val DATA_SOURCES = listOf("Biquote", "Twelve Data", "Yahoo Finance", "Custom API")
-const val APP_VERSION = "1.5"
+const val APP_VERSION = "1.6"
 
 val DEFAULT_WATCHLIST = listOf("EURUSD", "GBPUSD", "XAUUSD", "USDJPY", "USDCHF", "EURJPY", "AUDUSD", "BTCUSD", "ETHUSD")
 val CURATED = listOf(
@@ -539,6 +539,11 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
             }
         }
     }
+    // Arash Pattern signals (closed candles only, no repaint)
+    val arashCfg = indicators.firstOrNull { it.type == IndType.ARASH }
+    val patternSignals = remember(bars, arashCfg != null) {
+        if (arashCfg != null) detectArashPattern(bars) else emptyList()
+    }
     val oscillators = remember(bars, indicators) {
         indicators.filter { it.isOscillator }.map { cfg ->
             cfg to when (cfg.type) {
@@ -934,6 +939,40 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                         drawText(measurer, "${cfg.label} ${fmtPrice(lastV)}", Offset(10f, 8f),
                             TextStyle(color = baseCol, fontSize = 10.sp, fontWeight = FontWeight.Bold))
                     }
+                }
+                // Arash Pattern: level line (blue bullish / red bearish) + arrow
+                if (arashCfg != null) {
+                    val showArrows = arashCfg.period == 1
+                    for (sig in patternSignals) {
+                        if (sig.confirmIdx < firstIdx - 2 || sig.levelIdx > endIdx) continue
+                        val col = if (sig.bullish) Color.Blue else Color.Red
+                        val y = g.yOf(sig.level)
+                        val x1 = g.xOf(sig.levelIdx)
+                        val x2 = g.xOf(sig.confirmIdx) + candleW
+                        if (y in -20f..chartH + 20f && x2 > 0 && x1 < chartW)
+                            drawLine(col, Offset(max(0f, x1), y), Offset(min(chartW, x2), y),
+                                strokeWidth = 3f)
+                        if (showArrows && sig.confirmIdx in firstIdx until endIdx) {
+                            val cx = g.xOf(sig.confirmIdx)
+                            val ah = 14f; val aw = 9f
+                            val path = Path()
+                            if (sig.bullish) {
+                                val tipY = g.yOf(bars[sig.confirmIdx].low) + 8f
+                                path.moveTo(cx, tipY)
+                                path.lineTo(cx - aw, tipY + ah)
+                                path.lineTo(cx + aw, tipY + ah)
+                            } else {
+                                val tipY = g.yOf(bars[sig.confirmIdx].high) - 8f
+                                path.moveTo(cx, tipY)
+                                path.lineTo(cx - aw, tipY - ah)
+                                path.lineTo(cx + aw, tipY - ah)
+                            }
+                            path.close()
+                            drawPath(path, col)
+                        }
+                    }
+                    drawText(measurer, "Arash Pattern", Offset(10f, 24f),
+                        TextStyle(color = Color.Blue, fontSize = 10.sp, fontWeight = FontWeight.Bold))
                 }
                 // Drawings (+ live preview / pending point)
                 for (d in drawings + listOfNotNull(preview)) {
