@@ -466,7 +466,7 @@ fun ChartistApp() {
                         }
                     }
                     if (showLatest) {
-                        Box(Modifier.align(Alignment.BottomEnd).size(32.dp)
+                        Box(Modifier.align(Alignment.BottomEnd).padding(end = 12.dp, bottom = 20.dp).size(32.dp)
                             .clip(RoundedCornerShape(8.dp)).background(pal.accent)
                             .clickable { latestReset++ },
                             contentAlignment = Alignment.Center) {
@@ -1052,7 +1052,7 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                     }
                     val lastV = seriesList.firstOrNull()?.lastOrNull { it != null }
                     if (lastV != null) {
-                        drawText(measurer, "${cfg.label} ${fmtPrice(lastV)}", Offset(10f, 8f),
+                        drawText(measurer, "${cfg.label} ${fmtPrice(lastV)}", Offset(62.dp.toPx(), 8.dp.toPx()),
                             TextStyle(color = baseCol, fontSize = 10.sp, fontWeight = FontWeight.Bold))
                     }
                 }
@@ -1065,9 +1065,15 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                         val y = g.yOf(sig.level)
                         val x1 = g.xOf(sig.levelIdx)
                         val x2 = g.xOf(sig.confirmIdx) + candleW
-                        if (y in -20f..chartH + 20f && x2 > 0 && x1 < chartW)
-                            drawLine(col, Offset(max(0f, x1), y), Offset(min(chartW, x2), y),
-                                strokeWidth = 3f)
+                        if (y in -20f..chartH + 20f && x2 > 0 && x1 < chartW) {
+                            val a = Offset(max(0f, x1), y); val b2 = Offset(min(chartW, x2), y)
+                            // soft neon glow under the level line
+                            drawLine(col.copy(alpha = 0.10f), a, b2, strokeWidth = 11f)
+                            drawLine(col.copy(alpha = 0.20f), a, b2, strokeWidth = 7f)
+                            drawLine(col.copy(alpha = 0.40f), a, b2, strokeWidth = 4.5f)
+                            drawLine(col, a, b2, strokeWidth = 2.6f)
+                            drawLine(Color.White.copy(alpha = 0.55f), a, b2, strokeWidth = 1f)
+                        }
                         if (showArrows && sig.confirmIdx in firstIdx until endIdx) {
                             val cx = g.xOf(sig.confirmIdx)
                             val ah = 14f; val aw = 9f
@@ -1087,7 +1093,7 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                             drawPath(path, col)
                         }
                     }
-                    drawText(measurer, "Arash Pattern", Offset(10f, 24f),
+                    drawText(measurer, "Arash Pattern", Offset(62.dp.toPx(), 40.dp.toPx()),
                         TextStyle(color = Color.Blue, fontSize = 10.sp, fontWeight = FontWeight.Bold))
                 }
                 // Drawings (+ live preview / pending point)
@@ -1112,8 +1118,19 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                 val ly = g.yOf(last.close)
                 if (ly in 0f..chartH) {
                     val col = if (last.close >= last.open) colors.up else colors.down
-                    drawLine(col, Offset(0f, ly), Offset(chartW, ly), strokeWidth = 1f,
-                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f)))
+                    // neon glow: layered translucent strokes, bright core —
+                    // the line lifts off the candles like it is flying up
+                    val dash = PathEffect.dashPathEffect(floatArrayOf(7f, 6f))
+                    drawLine(col.copy(alpha = 0.08f), Offset(0f, ly), Offset(chartW, ly),
+                        strokeWidth = 12f, pathEffect = dash)
+                    drawLine(col.copy(alpha = 0.16f), Offset(0f, ly), Offset(chartW, ly),
+                        strokeWidth = 8f, pathEffect = dash)
+                    drawLine(col.copy(alpha = 0.35f), Offset(0f, ly), Offset(chartW, ly),
+                        strokeWidth = 4.5f, pathEffect = dash)
+                    drawLine(col, Offset(0f, ly), Offset(chartW, ly), strokeWidth = 2f,
+                        pathEffect = dash)
+                    drawLine(Color.White.copy(alpha = 0.65f), Offset(0f, ly), Offset(chartW, ly),
+                        strokeWidth = 0.9f, pathEffect = dash)
                     drawAxisLabel(measurer, fmtPrice(last.close), chartW, ly, col, Color.White, bold = true)
                 }
                 // Oscillator sub-windows (RSI / MACD)
@@ -1180,16 +1197,23 @@ fun CandleChart(symbol: String, bars: List<Bar>, colors: CandleColors, logScale:
                     candleW < 6f -> DateTimeFormatter.ofPattern("dd HH:mm")
                     else -> DateTimeFormatter.ofPattern("HH:mm")
                 }
-                // keep at least ~66px between labels at any zoom: never overlap
-                val labelEvery = max(1, ceil(66f / candleW).toInt())
+                // Labels never overlap at any zoom: spacing is based on the
+                // measured label width (in px, density-aware), and any label
+                // that would touch the previous one is skipped.
+                val sampleW = measurer.measure("00:00", labelStyle).size.width
+                val minGapPx = sampleW + 16.dp.toPx()
+                val labelEvery = max(1, ceil(minGapPx / candleW).toInt())
+                var lastLabelRight = -1e9f
                 for (i in firstIdx until endIdx) {
                     if (i % labelEvery != 0) continue
                     val cx = g.xOf(i)
                     if (cx < -20 || cx > chartW + 20) continue
-                    drawLine(pal.grid, Offset(cx, axisTop), Offset(cx, axisTop + 5f), strokeWidth = 1f)
                     val txt = Instant.ofEpochMilli(bars[i].time).atZone(zone).format(fmt)
                     val w = measurer.measure(txt, labelStyle).size.width
                     val lx = (cx - w / 2f).coerceIn(4.dp.toPx(), max(4.dp.toPx(), widthPx - w - 4.dp.toPx()))
+                    if (lx < lastLabelRight + 8.dp.toPx()) continue
+                    lastLabelRight = lx + w
+                    drawLine(pal.grid, Offset(cx, axisTop), Offset(cx, axisTop + 5f), strokeWidth = 1f)
                     drawText(measurer, txt, Offset(lx, axisTop + 3.dp.toPx()), labelStyle)
                 }
                 drawLine(pal.grid, Offset(0f, axisTop + timeH), Offset(widthPx, axisTop + timeH), strokeWidth = 1f)
