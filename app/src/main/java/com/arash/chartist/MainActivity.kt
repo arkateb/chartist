@@ -59,12 +59,24 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -72,6 +84,7 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Calendar
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.exp
@@ -127,7 +140,7 @@ data class Drawing(
 }
 
 val DATA_SOURCES = listOf("Biquote", "Yahoo", "Custom")
-const val APP_VERSION = "1.7"
+const val APP_VERSION = "1.9"
 
 val DEFAULT_WATCHLIST = listOf("EURUSD", "GBPUSD", "XAUUSD", "USDJPY", "USDCHF", "EURJPY", "AUDUSD", "BTCUSD", "ETHUSD")
 val CURATED = listOf(
@@ -282,6 +295,187 @@ object CustomSource {
         }
 }
 
+
+// ---------- Live ticks (Biquote SignalR) ----------
+data class LiveTick(
+    val symbol: String,
+    val bid: Double,
+    val ask: Double,
+    val mid: Double,
+    val timeMs: Long,
+    val dayDiffPercent: Double
+)
+
+data class LiveFeedState(val connected: Boolean = false, val tick: LiveTick? = null)
+
+object BiquoteLive {
+    private val client = OkHttpClient.Builder()
+        .pingInterval(20, TimeUnit.SECONDS)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .build()
+
+    /**
+     * Streams ticks for one symbol from Biquote's public SignalR hub.
+     * The flow reconnects by itself; cancelling collection closes the socket.
+     * Only the currently open chart subscribes, so leaving the chart (or
+     * switching symbol/source) tears the connection down.
+     */
+    fun stream(symbol: String): Flow<LiveFeedState> = callbackFlow {
+        var socket: WebSocket? = null
+        val job = launch(Dispatchers.IO) {
+            var backoffMs = 2_000L
+            while (isActive) {
+                val done = CompletableDeferred<Unit>()
+                try {
+                    val negotiate = Request.Builder()
+                        .url("https://biquote.io/hubs/tick/negotiate?negotiateVersion=1")
+                        .post("".toRequestBody("application/json".toMediaType()))
+                        .header("User-Agent", "Mozilla/5.0 Chartist/$APP_VERSION")
+                        .build()
+                    val token = client.newCall(negotiate).execute().use { response ->
+                        if (!response.isSuccessful) throw Exception("SignalR negotiate HTTP ${response.code}")
+                        JSONObject(response.body?.string() ?: "{}").getString("connectionToken")
+                    }
+                    val encoded = java.net.URLEncoder.encode(token, "UTF-8")
+                    val request = Request.Builder()
+                        .url("wss://biquote.io/hubs/tick?id=$encoded")
+                        .header("User-Agent", "Mozilla/5.0 Chartist/$APP_VERSION")
+                        .build()
+                    socket = client.newWebSocket(request, object : WebSocketListener() {
+                        private var subscribed = false
+
+                        override fun onOpen(webSocket: WebSocket, response: Response) {
+                            // SignalR JSON handshake first; subscribe after its ack.
+                            webSocket.send("{\"protocol\":\"json\",\"version\":1}\u001e")
+                        }
+
+                        override fun onMessage(webSocket: WebSocket, text: String) {
+                            for (frame in text.split('\u001e')) {
+                                if (frame.isBlank()) continue
+                                try {
+                                    val msg = JSONObject(frame)
+                                    if (!subscribed && msg.length() == 0) {
+                                        subscribed = true
+                                        val subscribe = JSONObject()
+                                            .put("type", 1)
+                                            .put("invocationId", "subscribe")
+                                            .put("target", "Subscribe")
+                                            .put("arguments", JSONArray().put(JSONArray().put(symbol)))
+                                        webSocket.send(subscribe.toString() + "\u001e")
+                                        trySend(LiveFeedState(connected = true))
+                                        backoffMs = 2_000L
+                                        continue
+                                    }
+                                    if (msg.optString("target") != "ReceiveTick") continue
+                                    val t = msg.optJSONArray("arguments")?.optJSONObject(0) ?: continue
+                                    if (!t.optString("symbol").equals(symbol, ignoreCase = true)) continue
+                                    val bid = t.optDouble("bid", Double.NaN)
+                                    val ask = t.optDouble("ask", Double.NaN)
+                                    val mid = t.optDouble("mid", if (bid.isFinite() && ask.isFinite()) (bid + ask) / 2 else bid)
+                                    if (!bid.isFinite() || bid <= 0) continue
+                                    val timeMs = try {
+                                        Instant.parse(t.getString("timestamp")).toEpochMilli()
+                                    } catch (_: Exception) {
+                                        System.currentTimeMillis()
+                                    }
+                                    trySend(
+                                        LiveFeedState(
+                                            connected = true,
+                                            tick = LiveTick(
+                                                symbol = symbol,
+                                                bid = bid,
+                                                ask = if (ask.isFinite() && ask > 0) ask else bid,
+                                                mid = if (mid.isFinite() && mid > 0) mid else bid,
+                                                timeMs = timeMs,
+                                                dayDiffPercent = t.optDouble("dayDiffPercent", 0.0)
+                                            )
+                                        )
+                                    )
+                                } catch (_: Exception) {
+                                    // Ignore keep-alive / malformed frames; the socket stays up.
+                                }
+                            }
+                        }
+
+                        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                            webSocket.close(1000, null)
+                            if (!done.isCompleted) done.complete(Unit)
+                        }
+
+                        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                            if (!done.isCompleted) done.complete(Unit)
+                        }
+
+                        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                            if (!done.isCompleted) done.complete(Unit)
+                        }
+                    })
+                    done.await()
+                } catch (_: Exception) {
+                    // Reconnect below; REST refresh keeps the chart usable meanwhile.
+                }
+                trySend(LiveFeedState(connected = false))
+                if (!isActive) break
+                delay(backoffMs)
+                backoffMs = min(backoffMs * 2, 30_000L)
+            }
+        }
+        awaitClose {
+            job.cancel()
+            socket?.close(1000, "chart closed")
+        }
+    }
+}
+
+private fun timeframeMillis(tf: Timeframe): Long? = when (tf) {
+    Timeframe.M1 -> 60_000L
+    Timeframe.M5 -> 5 * 60_000L
+    Timeframe.M15 -> 15 * 60_000L
+    Timeframe.M30 -> 30 * 60_000L
+    Timeframe.H1 -> 60 * 60_000L
+    Timeframe.H4 -> 4 * 60 * 60_000L
+    Timeframe.D1 -> 24 * 60 * 60_000L
+    Timeframe.W1, Timeframe.MN -> null
+}
+
+private fun aggregateBucketStart(timeMs: Long, tf: Timeframe): Long {
+    val cal = Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC"))
+    cal.timeInMillis = timeMs
+    if (tf == Timeframe.W1) cal.set(Calendar.DAY_OF_WEEK, Calendar.MONDAY)
+    if (tf == Timeframe.MN) cal.set(Calendar.DAY_OF_MONTH, 1)
+    cal.set(Calendar.HOUR_OF_DAY, 0)
+    cal.set(Calendar.MINUTE, 0)
+    cal.set(Calendar.SECOND, 0)
+    cal.set(Calendar.MILLISECOND, 0)
+    return cal.timeInMillis
+}
+
+/**
+ * Overlays the latest tick on the REST history: updates the forming candle,
+ * or opens the next candle when the timeframe rolls over. The Arash Pattern
+ * detector still ignores the last (forming) bar, so it never repaints.
+ */
+fun applyLiveTick(bars: List<Bar>, tick: LiveTick?, tf: Timeframe): List<Bar> {
+    if (bars.isEmpty() || tick == null) return bars
+    // A seeded weekend/old quote must not rewrite the last closed candle.
+    if (abs(System.currentTimeMillis() - tick.timeMs) > 180_000L) return bars
+    val price = tick.bid
+    val step = timeframeMillis(tf)
+    val bucket = if (step != null) tick.timeMs - (tick.timeMs % step)
+                 else aggregateBucketStart(tick.timeMs, tf)
+    val last = bars.last()
+    return when {
+        bucket < last.time -> bars
+        bucket == last.time -> bars.dropLast(1) + last.copy(
+            high = max(last.high, price),
+            low = min(last.low, price),
+            close = price
+        )
+        else -> bars + Bar(bucket, price, price, price, price)
+    }
+}
+
 suspend fun fetchBars(source: String, customUrl: String, apiKey: String,
                       symbol: String, tf: Timeframe): List<Bar> = when (source) {
     "Yahoo" -> Yahoo.bars(symbol, tf)
@@ -338,6 +532,8 @@ fun ChartistApp() {
             .filter { it.isNotBlank() }.mapNotNull { IndicatorConfig.parse(it) })
     }
     var bars by remember { mutableStateOf<List<Bar>>(emptyList()) }
+    var liveState by remember(symbol, dataSource) { mutableStateOf(LiveFeedState()) }
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var error by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(true) }
     var showSymbols by remember { mutableStateOf(false) }
@@ -389,6 +585,29 @@ fun ChartistApp() {
         }
     }
 
+    // Live ticks for the open chart (Biquote only). Switching symbol/source
+    // cancels this effect, which closes the socket; Yahoo/Custom keep the
+    // 15-second REST refresh above.
+    LaunchedEffect(symbol, dataSource) {
+        liveState = LiveFeedState()
+        if (dataSource == "Biquote") {
+            BiquoteLive.stream(symbol).collect { state ->
+                liveState = if (state.tick != null) state
+                            else state.copy(tick = liveState.tick)
+            }
+        }
+    }
+    LaunchedEffect(symbol, dataSource) {
+        while (isActive) {
+            nowMs = System.currentTimeMillis()
+            delay(5_000)
+        }
+    }
+    val liveTick = liveState.tick
+    val liveFresh = liveState.connected && liveTick != null &&
+        abs(nowMs - liveTick.timeMs) <= 180_000L
+    val displayBars = remember(bars, liveTick, tf) { applyLiveTick(bars, liveTick, tf) }
+
     MaterialTheme(colorScheme = if (dark)
         darkColorScheme(primary = pal.accent, background = pal.bg, surface = pal.panel, onBackground = pal.text, onSurface = pal.text)
     else
@@ -400,11 +619,24 @@ fun ChartistApp() {
                     verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f).clickable { showSymbols = true }) {
                         Text(symbol, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = pal.text)
-                        val last = bars.lastOrNull()
+                        val last = displayBars.lastOrNull()
                         if (last != null) {
-                            val chg = if (bars.size > 1) (last.close - bars[bars.size - 2].close) / bars[bars.size - 2].close * 100 else 0.0
+                            val chg = if (displayBars.size > 1) (last.close - displayBars[displayBars.size - 2].close) / displayBars[displayBars.size - 2].close * 100 else 0.0
                             Text("${fmtPrice(last.close)}   ${if (chg >= 0) "+" else ""}${"%.2f".format(chg)}%",
                                 fontSize = 13.sp, color = if (chg >= 0) COLOR_PRESETS[colorIdx].up else COLOR_PRESETS[colorIdx].down)
+                            if (dataSource == "Biquote") {
+                                val tick = liveTick
+                                Text(
+                                    when {
+                                        tick != null && liveFresh ->
+                                            "● LIVE   Bid ${fmtPrice(tick.bid)}   Ask ${fmtPrice(tick.ask)}"
+                                        tick != null -> "○ Last quote   Bid ${fmtPrice(tick.bid)}   Ask ${fmtPrice(tick.ask)}"
+                                        else -> "○ Connecting live…"
+                                    },
+                                    fontSize = 11.sp,
+                                    color = if (liveFresh) Color(0xFF26A69A) else pal.muted
+                                )
+                            }
                         } else Text(if (loading) "Loading…" else "—", fontSize = 13.sp, color = pal.muted)
                     }
                     IconButton(onClick = { showTimeframes = !showTimeframes }, modifier = Modifier.size(38.dp)) {
@@ -456,7 +688,7 @@ fun ChartistApp() {
                         .background(pal.panel)
                         .border(1.dp, pal.grid, RoundedCornerShape(12.dp))) {
                         when {
-                            bars.isNotEmpty() -> CandleChart(symbol, bars, COLOR_PRESETS[colorIdx], logScale, tf, pal,
+                            displayBars.isNotEmpty() -> CandleChart(symbol, displayBars, COLOR_PRESETS[colorIdx], logScale, tf, pal,
                                 tool, drawings, indicators, latestReset,
                                 onDrawingsChange = { saveDrawings(it) },
                                 onToolChange = { tool = it },
